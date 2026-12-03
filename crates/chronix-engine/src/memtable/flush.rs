@@ -20,8 +20,9 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::segment::writer::{SegmentMeta, SegmentWriter, SegmentWriterConfig};
 use chronix_core::types::Point;
@@ -48,6 +49,12 @@ pub struct FlushConfig {
     /// When the queue is full, `freeze_and_swap` rejects with `CapacityExceeded`.
     /// Default: 2.
     pub max_frozen_memtables: usize,
+    /// Number of measurement segments written concurrently by one flush.
+    ///
+    /// One flush writes one segment per measurement. At high measurement
+    /// cardinality a serial writer makes flush the write-path bottleneck;
+    /// this bounds the parallel writers (and therefore their peak memory).
+    pub flush_concurrency: usize,
     /// Directory to write segment files.
     pub segment_dir: PathBuf,
     /// Configuration for the segment writer.
@@ -62,6 +69,7 @@ impl Default for FlushConfig {
             stall_soft_fraction: 0.75,
             max_stall_delay: std::time::Duration::from_millis(100),
             max_frozen_memtables: 2,
+            flush_concurrency: 4,
             segment_dir: PathBuf::from("/tmp/chronix/segments"),
             segment_writer_config: SegmentWriterConfig::default(),
         }
@@ -281,48 +289,119 @@ impl FlushController {
         let max_wal_seq = frozen_mt.max_wal_seq();
         let flush_started = std::time::Instant::now();
 
-        let mut results = Vec::with_capacity(batches.len());
-        let mut written_paths: Vec<std::path::PathBuf> = Vec::new();
-        let outcome = (|| -> Result<()> {
-            for mb in batches {
-                // Estimate compressed bytes per row from the column count and
-                // derive the number of rows that fit `target_segment_size_bytes`;
-                // a measurement wider than that is written as several segments.
-                let max_rows_per_segment = estimate_max_rows(
-                    mb.batch.num_columns(),
-                    self.config.segment_writer_config.target_segment_size_bytes,
-                    self.config.segment_writer_config.max_row_group_size,
-                );
+        // One flush writes one segment per measurement. Build every
+        // (measurement, row-range) job first, then write the independent
+        // segment files concurrently; registration stays serial because the
+        // catalog, bloom map and tag index are shared mutable state.
+        #[derive(Clone, Copy)]
+        struct FlushJob {
+            batch_index: usize,
+            offset: usize,
+            len: usize,
+        }
 
-                let total = mb.batch.num_rows();
-                let mut offset = 0;
-                while offset < total {
-                    let len = max_rows_per_segment.min(total - offset);
-                    let slice = mb.batch.slice(offset, len);
-                    offset += len;
+        let mut jobs = Vec::new();
+        for (batch_index, mb) in batches.iter().enumerate() {
+            // Estimate compressed bytes per row from the column count and
+            // derive the number of rows that fit `target_segment_size_bytes`;
+            // a measurement wider than that is written as several segments.
+            let max_rows_per_segment = estimate_max_rows(
+                mb.batch.num_columns(),
+                self.config.segment_writer_config.target_segment_size_bytes,
+                self.config.segment_writer_config.max_row_group_size,
+            );
+            let total = mb.batch.num_rows();
+            let mut offset = 0;
+            while offset < total {
+                let len = max_rows_per_segment.min(total - offset);
+                jobs.push(FlushJob {
+                    batch_index,
+                    offset,
+                    len,
+                });
+                offset += len;
+            }
+        }
 
-                    let segment_path = self.next_segment_path();
-                    let mut writer = SegmentWriter::new(
-                        &segment_path,
-                        self.config.segment_writer_config.clone(),
-                    )?;
-                    let segment_meta =
-                        writer.finalize_batch(&slice, &mb.measurement, &mb.tag_columns)?;
-                    written_paths.push(segment_path);
-                    results.push(FlushResult {
-                        measurement: mb.measurement.clone(),
-                        series_keys: segment_meta.series_keys.clone(),
-                        segment_meta,
-                        max_wal_seq,
-                        points_flushed: len,
+        // Allocate segment ids in job order, before any worker starts. The
+        // workers then write independent files, but the catalog registration
+        // order stays deterministic and matches the serial implementation.
+        let segment_paths: Vec<PathBuf> = jobs.iter().map(|_| self.next_segment_path()).collect();
+        let concurrency = self.config.flush_concurrency.max(1).min(jobs.len().max(1));
+        let next_job = AtomicUsize::new(0);
+        let results_lock: Mutex<Vec<(usize, PathBuf, FlushResult)>> =
+            Mutex::new(Vec::with_capacity(jobs.len()));
+        let errors_lock: Mutex<Vec<MemtableError>> = Mutex::new(Vec::new());
+        let outcome = (|| -> Result<Vec<FlushResult>> {
+            std::thread::scope(|scope| {
+                for _ in 0..concurrency {
+                    scope.spawn(|| {
+                        loop {
+                            let index = next_job.fetch_add(1, Ordering::Relaxed);
+                            let Some(job) = jobs.get(index) else {
+                                break;
+                            };
+                            let mb = &batches[job.batch_index];
+                            let slice = mb.batch.slice(job.offset, job.len);
+                            let segment_path = &segment_paths[index];
+                            let result = (|| -> Result<FlushResult> {
+                                let mut writer = SegmentWriter::new(
+                                    segment_path,
+                                    self.config.segment_writer_config.clone(),
+                                )?;
+                                let segment_meta = writer.finalize_batch(
+                                    &slice,
+                                    &mb.measurement,
+                                    &mb.tag_columns,
+                                )?;
+                                Ok(FlushResult {
+                                    measurement: mb.measurement.clone(),
+                                    series_keys: segment_meta.series_keys.clone(),
+                                    segment_meta,
+                                    max_wal_seq,
+                                    points_flushed: job.len,
+                                })
+                            })();
+                            match result {
+                                Ok(result) => {
+                                    results_lock
+                                        .lock()
+                                        .push((index, segment_path.clone(), result))
+                                }
+                                Err(error) => {
+                                    let _ = std::fs::remove_file(segment_path);
+                                    errors_lock.lock().push(error);
+                                }
+                            }
+                        }
                     });
                 }
+            });
+
+            let errors = errors_lock.into_inner();
+            let mut pairs = results_lock.into_inner();
+            if let Some(error) = errors.into_iter().next() {
+                for (_, path, _) in &pairs {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
             }
-            register(&results)
+            pairs.sort_by_key(|(index, _, _)| *index);
+            let (written_paths, results): (Vec<PathBuf>, Vec<FlushResult>) = pairs
+                .into_iter()
+                .map(|(_, path, result)| (path, result))
+                .unzip();
+            if let Err(error) = register(&results) {
+                for path in &written_paths {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
+            }
+            Ok(results)
         })();
 
         match outcome {
-            Ok(()) => {
+            Ok(results) => {
                 let popped = self.frozen.write().pop_front();
                 debug_assert!(
                     popped.is_some_and(|m| Arc::ptr_eq(&m, &frozen_mt)),
@@ -342,12 +421,8 @@ impl FlushController {
                     .increment(1);
                 tracing::error!(
                     error = %e,
-                    segments_written = written_paths.len(),
                     "flush failed — the memtable stays frozen for the next attempt"
                 );
-                for path in written_paths {
-                    let _ = std::fs::remove_file(&path);
-                }
                 Err(e)
             }
         }

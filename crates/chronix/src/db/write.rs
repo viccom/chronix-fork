@@ -18,7 +18,6 @@
 //! 4. **Memtable** insertion of what the WAL holds, unconditionally.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
 
 use metrics::{counter, gauge, histogram};
 use tracing::{debug, warn};
@@ -410,14 +409,14 @@ impl super::Chronix {
     /// fsync failure, which needs the database reopened. A WAL that is full
     /// (`max_unflushed_wals` files) surfaces as the append error itself.
     ///
-    /// **Which of the two a full memtable is depends on the maintenance
-    /// thread.** `TransientOverload` is a promise — "back off, the flush that
-    /// clears this is already signalled" — and it is only true while
-    /// somebody is left to perform the flush. If that thread has ended, the
-    /// same condition never clears and the database has to be reopened, so
-    /// the honest answer is the persistent one. The server renders the two
-    /// differently on purpose: `Retry-After: 1` against `Retry-After: 60`
-    /// and a message naming the remedy.
+    /// **Which of the two a full memtable is depends on the background
+    /// threads.** `TransientOverload` is a promise — "back off, the flush that
+    /// clears this is already signalled" — and it is only true while the flush
+    /// thread is left to perform the flush. If a background thread has ended,
+    /// the database is degraded and has to be reopened, so the honest answer is
+    /// the persistent one. The server renders the two differently on purpose:
+    /// `Retry-After: 1` against `Retry-After: 60` and a message naming the
+    /// remedy.
     fn check_admission(&self) -> Result<()> {
         let mem = self.shards.total_memory();
         let max_mem = self.config.max_memtable_memory;
@@ -429,14 +428,17 @@ impl super::Chronix {
             );
             counter!("chronix_write_admission_rejected_total", "reason" => "memtable_full")
                 .increment(1);
-            if !self.maintenance_alive.load(Ordering::Acquire) {
+            if let Some(thread) = self.dead_background_thread() {
                 return Err(DbError::PersistentOverload {
                     reason: format!(
-                        "memtable memory at capacity ({mem} bytes >= {max_mem} bytes limit) and                          the maintenance thread is not running, so no flush will clear it;                          reopen the database"
+                        "memtable memory at capacity ({mem} bytes >= {max_mem} bytes limit) and \
+                         the {} thread is not running, so {}; reopen the database",
+                        thread.name(),
+                        thread.consequence(),
                     ),
                 });
             }
-            self.wake_maintenance();
+            self.wake_flush();
             return Err(DbError::TransientOverload {
                 reason: format!(
                     "memtable memory at capacity ({mem} bytes >= {max_mem} bytes limit)"
@@ -630,13 +632,13 @@ impl super::Chronix {
         }
     }
 
-    /// Wake the maintenance thread when the memtable is over its flush
+    /// Wake the dedicated flush thread when the memtable is over its flush
     /// threshold. Non-blocking: the flush happens on that thread.
     fn maybe_flush(&self) {
         let mem = self.shards.total_memory();
         gauge!("chronix_memtable_memory_bytes").set(mem as f64);
         if mem > self.config.memtable_flush_threshold {
-            self.wake_maintenance();
+            self.wake_flush();
         }
         // Past 90 % of the hard limit, say so: the next writes will be
         // refused by admission control until the flush lands.
@@ -648,7 +650,7 @@ impl super::Chronix {
                 "memtable memory exceeds 90% of max — triggering emergency flush"
             );
             counter!("chronix_memtable_emergency_flush_total").increment(1);
-            self.wake_maintenance();
+            self.wake_flush();
         }
     }
 }

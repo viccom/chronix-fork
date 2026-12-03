@@ -220,6 +220,14 @@ pub struct WalConfig {
     /// Controls how long a waiter blocks before promoting itself to sync leader.
     #[serde(default = "default_group_sync_timeout_secs")]
     pub group_sync_timeout_secs: u64,
+    /// Optional delay before a group-commit leader flushes and fsyncs.
+    ///
+    /// Zero preserves upstream behaviour: the leader syncs immediately. A
+    /// small delay lets writers that arrive while the leader sleeps append to
+    /// the same WAL buffer, so one small write + fsync covers several batches.
+    /// It adds at most this much acknowledgement latency; the default is zero.
+    #[serde(default)]
+    pub group_commit_delay: Duration,
 }
 
 /// Default CDC event-bus capacity, in events.
@@ -247,6 +255,7 @@ impl Default for WalConfig {
             max_unflushed_wals: 4,
             compress: true,
             group_sync_timeout_secs: 30,
+            group_commit_delay: Duration::ZERO,
         }
     }
 }
@@ -316,9 +325,9 @@ const fn default_zstd_level() -> i32 {
 
 /// Taking a checkpoint on a schedule, and keeping the last few.
 ///
-/// Run by the maintenance thread, beside the flush, compaction, rollup and
-/// retention passes — the deployments this is for have no scheduler of their
-/// own. Off unless `interval_secs` is set.
+/// Run by the maintenance thread, alongside the dedicated flush thread and the
+/// compaction, rollup and retention passes — the deployments this is for have
+/// no scheduler of their own. Off unless `interval_secs` is set.
 ///
 /// ```toml
 /// [database.checkpoints]
@@ -501,6 +510,12 @@ pub struct ChronixConfig {
     pub memtable_flush_threshold: usize,
     /// Maximum total memtable memory across active + frozen (default: 256 MB).
     pub max_memtable_memory: usize,
+    /// Number of measurement segments a flush writes concurrently.
+    ///
+    /// Chronix writes one segment per measurement; at 1000 measurements a
+    /// single-threaded flush is the write-path bottleneck. Default 4 keeps
+    /// peak flush memory bounded while using the host's cores.
+    pub flush_concurrency: usize,
     /// Time-shard duration (default: 1 hour).
     pub shard_duration: Duration,
     /// Out-of-order tolerance in shard units (default: 2).
@@ -735,6 +750,11 @@ impl ChronixConfig {
                 ),
             });
         }
+        if self.flush_concurrency == 0 {
+            return Err(ConfigError::Validation {
+                message: "flush_concurrency must be > 0".into(),
+            });
+        }
         if self.shard_duration.is_zero() {
             return Err(ConfigError::Validation {
                 message: "shard_duration must be > 0".into(),
@@ -794,6 +814,7 @@ pub struct ChronixConfigBuilder {
     wal: WalConfig,
     memtable_flush_threshold: usize,
     max_memtable_memory: usize,
+    flush_concurrency: usize,
     shard_duration: Duration,
     ooo_shard_tolerance: u32,
     retention: Option<Duration>,
@@ -828,7 +849,8 @@ impl Default for ChronixConfigBuilder {
             wal: WalConfig::default(),
             memtable_flush_threshold: 64 * 1024 * 1024, // 64 MB
             max_memtable_memory: 256 * 1024 * 1024,     // 256 MB
-            shard_duration: Duration::from_secs(3600),  // 1 hour
+            flush_concurrency: 4,
+            shard_duration: Duration::from_secs(3600), // 1 hour
             ooo_shard_tolerance: 2,
             retention: None,
             measurement_retention: HashMap::new(),
@@ -886,6 +908,17 @@ impl ChronixConfigBuilder {
         self
     }
 
+    /// Set an optional delay before a group-commit leader flushes and fsyncs.
+    ///
+    /// Zero (the default) keeps immediate group commit. A small delay trades
+    /// acknowledgement latency for fewer WAL writes and fsyncs under a burst
+    /// of small batches.
+    #[must_use]
+    pub fn wal_group_commit_delay(mut self, delay: Duration) -> Self {
+        self.wal.group_commit_delay = delay;
+        self
+    }
+
     /// Set the memtable flush threshold in bytes.
     #[must_use]
     pub fn memtable_flush_threshold(mut self, size: usize) -> Self {
@@ -897,6 +930,13 @@ impl ChronixConfigBuilder {
     #[must_use]
     pub fn max_memtable_memory(mut self, size: usize) -> Self {
         self.max_memtable_memory = size;
+        self
+    }
+
+    /// Set how many measurement segments a flush writes concurrently.
+    #[must_use]
+    pub fn flush_concurrency(mut self, concurrency: usize) -> Self {
+        self.flush_concurrency = concurrency;
         self
     }
 
@@ -1114,6 +1154,7 @@ impl ChronixConfigBuilder {
             wal: self.wal,
             memtable_flush_threshold: self.memtable_flush_threshold,
             max_memtable_memory: self.max_memtable_memory,
+            flush_concurrency: self.flush_concurrency,
             shard_duration: self.shard_duration,
             ooo_shard_tolerance: self.ooo_shard_tolerance,
             retention: self.retention,
@@ -1437,6 +1478,16 @@ mod tests {
     }
 
     #[test]
+    fn builder_zero_flush_concurrency() {
+        let err = ChronixConfig::builder()
+            .data_dir("./data")
+            .flush_concurrency(0)
+            .build()
+            .unwrap_err();
+        assert!(err.to_string().contains("flush_concurrency"));
+    }
+
+    #[test]
     fn builder_zero_wal_max_file_size() {
         let err = ChronixConfig::builder()
             .data_dir("./data")
@@ -1503,6 +1554,7 @@ mod tests {
             max_unflushed_wals: 8,
             compress: true,
             group_sync_timeout_secs: 5,
+            group_commit_delay: Duration::from_millis(1),
         };
         let json = serde_json::to_string(&config).unwrap();
         let back: WalConfig = serde_json::from_str(&json).unwrap();

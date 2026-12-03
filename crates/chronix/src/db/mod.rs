@@ -30,7 +30,7 @@ pub use stream::BatchStream;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dashmap::{DashMap, DashSet};
 use fs2::FileExt;
@@ -203,17 +203,51 @@ pub(super) fn unix_ms_now() -> u64 {
 /// are no separate read and write handles to keep in step.
 pub struct Chronix {
     pub(crate) inner: Arc<DbInner>,
-    /// The maintenance thread's own handle. It never closes the database
-    /// and is not counted when deciding whether a user's handle is the
-    /// last one.
-    pub(crate) maintenance: bool,
+    /// A background thread's own handle (maintenance or flush). It never
+    /// closes the database and is not counted in [`DbInner::user_handles`],
+    /// which is how "this is the last user handle" is decided.
+    pub(crate) background: bool,
+}
+
+/// A background thread whose loss changes what the database can still do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackgroundThread {
+    Maintenance,
+    Flush,
+}
+
+impl BackgroundThread {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Maintenance => "maintenance",
+            Self::Flush => "flush",
+        }
+    }
+
+    pub(super) const fn consequence(self) -> &'static str {
+        match self {
+            Self::Maintenance => {
+                "compaction, rollups and retention have stopped; the engine can no longer reclaim or aggregate data"
+            }
+            Self::Flush => "a full memtable cannot drain and writes will be refused",
+        }
+    }
 }
 
 impl Clone for Chronix {
     fn clone(&self) -> Self {
+        // A clone of a user handle is a user handle, so it counts against
+        // [`DbInner::user_handles`]; a clone of a background thread's handle
+        // stays a background handle and does not. Propagating the flag keeps
+        // the increment here and the decrement in `Drop` in step, which
+        // `strong_count` could not once the flush thread took its handle
+        // outside the lifecycle lock.
+        if !self.background {
+            self.inner.user_handles.fetch_add(1, Ordering::Relaxed);
+        }
         Self {
             inner: Arc::clone(&self.inner),
-            maintenance: false,
+            background: self.background,
         }
     }
 }
@@ -328,8 +362,8 @@ pub struct DbInner {
     /// CDC event bus for streaming change events.
     #[cfg(feature = "streaming")]
     pub(super) cdc_bus: EventBus,
-    /// Wakes the maintenance thread: writers set the flag when a memtable
-    /// crosses its threshold so the flush happens off the write path.
+    /// Wakes the maintenance thread for a scheduled pass or shutdown. Flushes
+    /// have their own `flush_wake` and never wait behind a compaction pass.
     pub(crate) maintenance_wake: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
     /// Tells the maintenance thread to exit. Shared by `Arc` so the thread
     /// can read it without taking a handle.
@@ -337,15 +371,11 @@ pub struct DbInner {
     /// Whether the maintenance thread is still running.
     ///
     /// **Consulted on the write path, which is the only reason it exists.**
-    /// Everything a database does for itself happens on that thread — the
-    /// flush that a full memtable is waiting for, compaction, rollup
-    /// materialisation, retention — and if it ends, none of it happens again
-    /// for the life of the process. Nothing reported that: writes kept being
-    /// accepted until the memtable filled, then were refused as
-    /// `TransientOverload`, whose message promises that "a flush is
-    /// signalled and will resolve it" — a promise nothing was left to keep.
-    /// `/ready` stayed `200` throughout, so an orchestrator never restarted
-    /// the one process that needed restarting.
+    /// Compaction, rollup materialisation and retention happen on that thread;
+    /// the dedicated flush thread is separate. If maintenance ends, writes keep
+    /// succeeding for a while but the engine cannot reclaim or aggregate for
+    /// the life of the process, so `check_writable` refuses them and `/ready`
+    /// can name the lost thread.
     ///
     /// Cleared by a guard inside the thread, so a panic clears it too.
     pub(crate) maintenance_alive: Arc<AtomicBool>,
@@ -353,9 +383,30 @@ pub struct DbInner {
     pub(crate) maintenance_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Its id, so `close()` running *on* that thread does not join itself.
     pub(crate) maintenance_thread_id: std::sync::OnceLock<std::thread::ThreadId>,
-    /// Serialises "is this the last user handle?" against the maintenance
-    /// thread taking or dropping its own handle. Shared with the thread by
-    /// `Arc` so it can be taken without upgrading the database first.
+    /// Live user (non-background) handles, including clones.
+    ///
+    /// The number `Drop` tests against zero to decide whether this handle is
+    /// the last user handle that should close the database. `Arc::strong_count`
+    /// cannot answer that once the dedicated flush thread holds its `Arc`
+    /// *outside* the lifecycle lock (it must, so compaction can never starve
+    /// a full memtable): a transient flush handle would inflate the count and
+    /// let a genuine last-drop skip `close()`. Every user handle — the one
+    /// `open` returns and each clone of it — is counted here; a background
+    /// thread's handle is not, and neither are clones made from it.
+    pub(crate) user_handles: AtomicUsize,
+    /// Wakes the dedicated flush thread. Separate from the maintenance wake:
+    /// compaction may hold the maintenance thread for minutes, and a full
+    /// memtable must not wait for it.
+    pub(crate) flush_wake: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+    /// Tells the flush thread to exit.
+    pub(crate) stop_flush: Arc<AtomicBool>,
+    /// Whether the flush thread is still running.
+    pub(crate) flush_alive: Arc<AtomicBool>,
+    /// The flush thread, joined by `close()`.
+    pub(crate) flush_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Serialises the last user handle's close path against a maintenance pass
+    /// that is already running. Shared with the thread by `Arc` so it can be
+    /// taken without upgrading the database first.
     pub(crate) lifecycle: Arc<parking_lot::Mutex<()>>,
     /// Held for read by every writer from its WAL append to its memtable
     /// insert, and for write by the WAL-floor computation — so the floor
@@ -667,6 +718,7 @@ impl Chronix {
         let flush_cfg = FlushConfig {
             flush_threshold: config.memtable_flush_threshold,
             max_memory: config.max_memtable_memory,
+            flush_concurrency: config.flush_concurrency,
             segment_dir: segments_dir.clone(),
             segment_writer_config: SegmentWriterConfig {
                 row_group_size: 65_536,
@@ -801,8 +853,9 @@ impl Chronix {
         let cdc_capacity = config.cdc_capacity;
 
         let db = Self {
-            maintenance: false,
+            background: false,
             inner: Arc::new(DbInner {
+                user_handles: AtomicUsize::new(1),
                 config,
                 wal,
                 shards,
@@ -844,6 +897,10 @@ impl Chronix {
                 maintenance_alive: Arc::new(AtomicBool::new(false)),
                 maintenance_thread: parking_lot::Mutex::new(None),
                 maintenance_thread_id: std::sync::OnceLock::new(),
+                flush_wake: Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new())),
+                stop_flush: Arc::new(AtomicBool::new(false)),
+                flush_alive: Arc::new(AtomicBool::new(false)),
+                flush_thread: parking_lot::Mutex::new(None),
                 lifecycle: Arc::new(parking_lot::Mutex::new(())),
                 write_epoch: parking_lot::RwLock::new(()),
                 flush_gate: parking_lot::Mutex::new(()),
@@ -877,7 +934,7 @@ impl Chronix {
         }
         db.load_detector_marks();
         if !read_only {
-            crate::maintenance::spawn(&db);
+            crate::maintenance::spawn(&db)?;
         }
         Ok(db)
     }
@@ -953,12 +1010,35 @@ impl Chronix {
         }
     }
 
-    /// Ask the maintenance thread to run now — a memtable crossed its
-    /// threshold, or a flush is wanted before the next tick.
+    /// Ask the maintenance thread to wake now — used by shutdown and tests.
+    /// Flush requests go to [`Self::wake_flush`] instead.
     pub(super) fn wake_maintenance(&self) {
         let (flag, cv) = &*self.maintenance_wake;
         *flag.lock() = true;
         cv.notify_one();
+    }
+
+    /// Ask the dedicated flush thread to run now.
+    pub(super) fn wake_flush(&self) {
+        let (flag, cv) = &*self.flush_wake;
+        *flag.lock() = true;
+        cv.notify_one();
+    }
+
+    /// A background thread that is no longer running, if any.
+    ///
+    /// A lost flush thread cannot drain a full memtable; a lost maintenance
+    /// thread stops compaction, rollups and retention, so writes have a finite
+    /// runway before the same refusal. Naming *which* one died is what lets an
+    /// operator act: these are different faults with different urgency.
+    pub(super) fn dead_background_thread(&self) -> Option<BackgroundThread> {
+        if !self.maintenance_alive.load(Ordering::Acquire) {
+            Some(BackgroundThread::Maintenance)
+        } else if !self.flush_alive.load(Ordering::Acquire) {
+            Some(BackgroundThread::Flush)
+        } else {
+            None
+        }
     }
 }
 
@@ -1039,18 +1119,26 @@ impl Chronix {
 
 impl Drop for Chronix {
     fn drop(&mut self) {
-        // The maintenance thread's handle never closes; only the last *user*
-        // handle does. The thread takes and drops its handle under the
-        // lifecycle lock, so under that lock a count of one means exactly
-        // "this is the last user handle". The thread only ever `try_lock`s,
-        // so holding it here while `close()` joins the thread cannot
-        // deadlock.
-        if self.maintenance {
+        // Background threads' handles never close; only the last *user*
+        // handle does. `user_handles` is maintained alongside the `Arc`
+        // count, so a background thread holding an upgrade outside the
+        // lifecycle lock can neither postpone nor suppress this close.
+        if self.background {
             return;
         }
+        let prev = self.inner.user_handles.fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return;
+        }
+        // Last user handle. Take the lifecycle lock so a maintenance pass
+        // that is mid-compaction has dropped its own handle before `close()`
+        // joins that thread. The maintenance thread only ever `try_lock`s,
+        // so holding it here while `close()` joins the thread cannot
+        // deadlock. The flush thread never touches `user_handles`, which is
+        // the whole reason the count is not `strong_count`.
         let lifecycle = Arc::clone(&self.lifecycle);
         let _guard = lifecycle.lock();
-        if Arc::strong_count(&self.inner) != 1 {
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
         // Wrap the drop body in catch_unwind to prevent a double-panic

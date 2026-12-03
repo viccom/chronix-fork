@@ -54,7 +54,9 @@ use arrow::array::{
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
-use memmap2::{Advice, Mmap, UncheckedAdvice};
+use memmap2::Mmap;
+#[cfg(unix)]
+use memmap2::{Advice, UncheckedAdvice};
 
 use chronix_encoding::{ColumnDecoder, DecodedColumn, EncodedBlock};
 
@@ -233,6 +235,7 @@ impl SegmentReader {
         // Hint the OS that we will read sequentially through the
         // mapping.  On Linux this sets MADV_SEQUENTIAL which doubles the
         // default read-ahead window, reducing page faults on sequential scans.
+        #[cfg(unix)]
         data.advise(Advice::Sequential)?;
 
         if data.len() < HEADER_SIZE + FOOTER_SIZE {
@@ -533,6 +536,7 @@ impl SegmentReader {
         let len = block_meta.length as usize;
         if start.saturating_add(len) <= self.data.len() {
             // madvise(MADV_WILLNEED) — non-blocking hint to the kernel.
+            #[cfg(unix)]
             if let Err(e) = self.data.advise_range(Advice::WillNeed, start, len) {
                 tracing::trace!(
                     offset = start,
@@ -1046,8 +1050,11 @@ impl SegmentReader {
         // SAFETY: We hold a read-only file-backed Mmap and all column data has
         // already been decoded into owned Arrow arrays above.  No references into
         // the mapped region remain, so releasing the pages is safe.
-        #[allow(unsafe_code)]
-        let _ = unsafe { self.data.unchecked_advise(UncheckedAdvice::DontNeed) };
+        #[cfg(unix)]
+        {
+            #[allow(unsafe_code)]
+            let _ = unsafe { self.data.unchecked_advise(UncheckedAdvice::DontNeed) };
+        }
 
         Ok(batch)
     }

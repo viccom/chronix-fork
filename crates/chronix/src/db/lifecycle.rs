@@ -20,7 +20,7 @@ use crate::retention;
 impl super::Chronix {
     /// Flush every memtable to segment files and advance the WAL floor.
     ///
-    /// Normally the maintenance thread does this when a memtable crosses
+    /// Normally the dedicated flush thread does this when a memtable crosses
     /// its threshold; call it to make everything durable in segments now.
     /// One flush runs at a time; a concurrent caller waits for it.
     ///
@@ -136,6 +136,18 @@ impl super::Chronix {
             }
         }
 
+        // Stop the flush worker too. It may be inside `flush()` holding the
+        // flush gate; join before taking that gate below so the close path
+        // cannot deadlock with it.
+        self.stop_flush.store(true, Ordering::Release);
+        self.wake_flush();
+        let flush_handle = self.flush_thread.lock().take();
+        if let Some(handle) = flush_handle
+            && handle.join().is_err()
+        {
+            warn!("flush thread panicked");
+        }
+
         {
             let _gate = self.flush_gate.lock();
             let mut any_failed = false;
@@ -190,12 +202,12 @@ impl super::Chronix {
     /// Whether the database can accept writes at all, and why not.
     ///
     /// Persistent conditions only: closed, a WAL poisoned by a failed `fsync`,
-    /// or a maintenance thread that has ended — each refuses every write until
-    /// the database is reopened. A full memtable waiting on a flush is transient
-    /// back-pressure and is not reported. A lost maintenance thread is reported
-    /// while writes still succeed, so an orchestrator can restart the process
-    /// before nothing flushes and the memtable fills. `chronixd`'s `/ready` is the
-    /// caller.
+    /// or a background thread (maintenance or flush) that has ended — each
+    /// refuses every write until the database is reopened. A full memtable
+    /// waiting on a flush is transient back-pressure and is not reported. A lost
+    /// background thread is reported while writes still succeed, so an
+    /// orchestrator can restart the process before the memtable fills.
+    /// `chronixd`'s `/ready` is the caller.
     ///
     /// # Errors
     ///
@@ -210,12 +222,14 @@ impl super::Chronix {
                     .into(),
             });
         }
-        if !self.maintenance_alive.load(Ordering::Acquire) {
+        if let Some(thread) = self.dead_background_thread() {
             return Err(DbError::PersistentOverload {
-                reason: "the maintenance thread is not running, so nothing flushes, \
-                         compacts, materialises a rollup or expires a shard; the \
-                         database must be closed and reopened"
-                    .into(),
+                reason: format!(
+                    "the {} thread is not running, so {}; the database must be \
+                     closed and reopened",
+                    thread.name(),
+                    thread.consequence(),
+                ),
             });
         }
         Ok(())
@@ -660,8 +674,9 @@ impl super::Chronix {
         metrics::counter!("chronix_series_released_total").increment(released as u64);
         // The duration is reported because the pass is linear in the total
         // number of series entries across every surviving segment's sidecar,
-        // and it runs on the maintenance thread — the same thread a full
-        // memtable is waiting on. Measured at 25 ms for 500 segments × 50
+        // and it runs on the maintenance thread, which can delay compaction and
+        // retention even though flushes have their own thread. Measured at 25 ms
+        // for 500 segments × 50
         // series and 2.0 s for 8 000 × 500, so an operator seeing the latter
         // is seeing a real stall rather than guessing about one.
         info!(

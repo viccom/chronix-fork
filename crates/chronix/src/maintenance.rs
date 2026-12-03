@@ -1,7 +1,7 @@
 //! The built-in maintenance thread.
 //!
-//! A `Chronix` maintains itself: one thread per open database flushes a
-//! memtable as soon as it crosses its threshold, and every
+//! A `Chronix` maintains itself: one dedicated flush thread per open database
+//! drains a memtable as soon as it crosses its threshold, and every
 //! [`ChronixConfig::maintenance_interval`](chronix_core::ChronixConfig::maintenance_interval)
 //! runs the background passes — compaction (which materialises rollups),
 //! garbage collection, retention. The embedded caller starts nothing;
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::db::{Chronix, DbInner};
+use crate::error::{DbError, Result};
 
 /// How often the thread wakes on its own when nothing signals it.
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -40,24 +41,113 @@ impl Drop for AliveGuard {
 }
 
 /// Spawn the maintenance thread for a freshly opened database.
-pub(crate) fn spawn(db: &Chronix) {
+///
+/// # Errors
+///
+/// Returns [`DbError::Internal`] if the operating system refuses to create the
+/// thread. `Chronix::open` propagates that error instead of panicking, so an
+/// embedded host can enter its fail-soft `init_failed` path.
+pub(crate) fn spawn(db: &Chronix) -> Result<()> {
     let weak = Arc::downgrade(&db.inner);
     let lifecycle = Arc::clone(&db.lifecycle);
     let wake = Arc::clone(&db.maintenance_wake);
     let stop = Arc::clone(&db.stop_maintenance);
     let alive = Arc::clone(&db.maintenance_alive);
     let interval = db.config.maintenance_interval;
-    let flush_threshold = db.config.memtable_flush_threshold;
     alive.store(true, std::sync::atomic::Ordering::Release);
     let handle = std::thread::Builder::new()
         .name("chronix::maintenance".into())
         .spawn(move || {
             let _alive = AliveGuard(alive);
-            run(&weak, &lifecycle, &wake, &stop, interval, flush_threshold);
+            run(&weak, &lifecycle, &wake, &stop, interval);
         })
-        .expect("spawning the maintenance thread cannot fail on a working OS");
+        .map_err(|error| {
+            db.maintenance_alive
+                .store(false, std::sync::atomic::Ordering::Release);
+            DbError::Internal(format!("spawning the maintenance thread: {error}"))
+        })?;
     let _ = db.maintenance_thread_id.set(handle.thread().id());
     *db.maintenance_thread.lock() = Some(handle);
+    spawn_flush(db)
+}
+
+/// Clears the flush liveness flag however the thread leaves.
+struct FlushAliveGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for FlushAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+        metrics::gauge!("chronix_flush_running").set(0.0);
+    }
+}
+
+/// Spawn the dedicated flush thread.
+///
+/// The maintenance thread runs compaction synchronously. A memtable that
+/// crosses its threshold while compaction is in flight must still be able to
+/// drain, so flush gets its own thread instead of sharing the maintenance
+/// pass. `flush()` already has its own `flush_gate`, so the two threads can
+/// only ever run one flush at a time.
+///
+/// # Errors
+///
+/// Returns [`DbError::Internal`] if the operating system refuses to create the
+/// thread; [`spawn`] propagates the same fail-soft path.
+fn spawn_flush(db: &Chronix) -> Result<()> {
+    let weak = Arc::downgrade(&db.inner);
+    let wake = Arc::clone(&db.flush_wake);
+    let stop = Arc::clone(&db.stop_flush);
+    let alive = Arc::clone(&db.flush_alive);
+    let threshold = db.config.memtable_flush_threshold;
+    alive.store(true, std::sync::atomic::Ordering::Release);
+    let handle = std::thread::Builder::new()
+        .name("chronix::flush".into())
+        .spawn(move || {
+            let _alive = FlushAliveGuard(alive);
+            run_flush(&weak, &wake, &stop, threshold);
+        })
+        .map_err(|error| {
+            db.flush_alive
+                .store(false, std::sync::atomic::Ordering::Release);
+            DbError::Internal(format!("spawning the flush thread: {error}"))
+        })?;
+    *db.flush_thread.lock() = Some(handle);
+    Ok(())
+}
+
+fn run_flush(
+    weak: &Weak<DbInner>,
+    wake: &(parking_lot::Mutex<bool>, parking_lot::Condvar),
+    stop: &std::sync::atomic::AtomicBool,
+    flush_threshold: usize,
+) {
+    loop {
+        {
+            let (flag, cv) = wake;
+            let mut requested = flag.lock();
+            if !*requested {
+                cv.wait_for(&mut requested, IDLE_TICK);
+            }
+            *requested = false;
+        }
+        if stop.load(std::sync::atomic::Ordering::Acquire) || weak.strong_count() == 0 {
+            return;
+        }
+        let Some(probe) = weak.upgrade() else {
+            return;
+        };
+        let db = Chronix {
+            inner: probe,
+            background: true,
+        };
+        if db.shards.total_memory() > flush_threshold {
+            match db.flush() {
+                Ok(results) => debug!(segments = results.len(), "flush worker: flushed"),
+                Err(crate::error::DbError::Closed) => return,
+                Err(error) => warn!(error = %error, "flush worker: flush failed"),
+            }
+        }
+    }
 }
 
 fn run(
@@ -66,7 +156,6 @@ fn run(
     wake: &(parking_lot::Mutex<bool>, parking_lot::Condvar),
     stop: &std::sync::atomic::AtomicBool,
     interval: Duration,
-    flush_threshold: usize,
 ) {
     let mut last_pass = Instant::now();
     // Not `Instant::now()`: a scheduled checkpoint is wanted *at* startup as
@@ -116,20 +205,14 @@ fn run(
         }
         let db = Chronix {
             inner: probe,
-            maintenance: true,
+            background: true,
         };
 
         // A panic in one pass must not end the thread and with it every
         // later flush, compaction, rollup and retention pass. `AliveGuard`
         // covers the loop leaving for any reason this does not catch.
         let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            one_pass(
-                &db,
-                &mut last_pass,
-                &mut last_checkpoint,
-                interval,
-                flush_threshold,
-            )
+            one_pass(&db, &mut last_pass, &mut last_checkpoint, interval)
         }));
         match closed {
             Ok(true) => return,
@@ -155,16 +238,7 @@ fn one_pass(
     last_pass: &mut Instant,
     last_checkpoint: &mut Option<Instant>,
     interval: Duration,
-    flush_threshold: usize,
 ) -> bool {
-    if db.shards.total_memory() > flush_threshold {
-        match db.flush() {
-            Ok(results) => debug!(segments = results.len(), "maintenance: flushed"),
-            Err(crate::error::DbError::Closed) => return true,
-            Err(e) => warn!(error = %e, "maintenance: flush failed"),
-        }
-    }
-
     if !interval.is_zero() && last_pass.elapsed() >= interval {
         *last_pass = Instant::now();
         match db.compact() {
@@ -258,13 +332,11 @@ mod tests {
     /// A database that has lost its maintenance thread says so, before the
     /// memtable fills and after it.
     ///
-    /// Everything a database does for itself happens on that thread. When it
-    /// ends, nothing flushes, compacts, materialises a rollup or expires a
-    /// shard again — and nothing reported it: writes were accepted until the
-    /// memtable filled and then refused as `TransientOverload`, whose message
-    /// promises that "a flush is signalled and will resolve it". Nothing was
-    /// left to keep that promise, and `/ready` answered `200` throughout, so
-    /// an orchestrator never restarted the one process that needed it.
+    /// The maintenance thread no longer flushes, but losing it still stops
+    /// compaction, rollup materialisation and retention, so the database has a
+    /// finite write runway. Historically nothing reported that: writes were
+    /// accepted until the memtable filled and then refused as
+    /// `TransientOverload`, while `/ready` answered `200` throughout.
     #[test]
     fn a_database_without_its_maintenance_thread_is_not_writable() {
         let tmp = TempDir::new().unwrap();
@@ -330,6 +402,45 @@ mod tests {
         db.close().unwrap();
     }
 
+    /// The flush thread is a distinct failure: compaction can continue while
+    /// a full memtable has nothing left to drain it. The diagnosis must name
+    /// that thread, not report the still-running maintenance thread.
+    #[test]
+    fn a_database_without_its_flush_thread_is_not_writable() {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(
+            ChronixConfig::builder()
+                .data_dir(tmp.path())
+                .maintenance_interval(Duration::ZERO)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+
+        db.stop_flush
+            .store(true, std::sync::atomic::Ordering::Release);
+        db.wake_flush();
+        assert!(
+            wait_until(Duration::from_secs(5), || !db
+                .flush_alive
+                .load(std::sync::atomic::Ordering::Acquire)),
+            "the flush thread clears the liveness flag as it leaves"
+        );
+
+        let err = db
+            .check_writable()
+            .expect_err("a database with no flush thread is not writable");
+        assert!(
+            err.to_string().contains("flush thread"),
+            "the reason names the lost thread: {err}"
+        );
+        assert!(
+            err.to_string().contains("cannot drain"),
+            "the reason names the consequence: {err}"
+        );
+        db.close().unwrap();
+    }
+
     /// A memtable over its threshold is flushed without anybody calling
     /// `flush()`.
     #[test]
@@ -355,7 +466,7 @@ mod tests {
             wait_until(Duration::from_secs(10), || {
                 !db.segments_of("cpu").is_empty()
             }),
-            "the maintenance thread should have flushed"
+            "the dedicated flush thread should have flushed"
         );
         let plan = db
             .query()
@@ -476,5 +587,50 @@ mod tests {
         .unwrap();
         assert_eq!(db.wal_replayed_records(), 0);
         db.close().unwrap();
+    }
+
+    /// A background handle must not make the last user drop skip `close()`.
+    ///
+    /// The dedicated flush thread upgrades its weak reference outside the
+    /// lifecycle lock, so it can hold a strong handle at the moment the last
+    /// user handle drops. Testing against `Arc::strong_count` would read that
+    /// transient handle and silently leak the WAL snapshot and directory
+    /// lock. Hold a background handle for the whole test to make the race
+    /// deterministic: only `user_handles` can distinguish it from a user.
+    #[test]
+    fn last_user_drop_closes_with_a_background_handle_alive() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let db = Chronix::open(
+            ChronixConfig::builder()
+                .data_dir(&path)
+                .maintenance_interval(Duration::ZERO)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        db.insert(&test_point("cpu", "srv-1", 1_000_000_000, 1.0))
+            .unwrap();
+
+        let background = Chronix {
+            inner: std::sync::Arc::clone(&db.inner),
+            background: true,
+        };
+        drop(db);
+
+        // close() released the directory lock and emptied the WAL. Reopening
+        // would fail (or replay a record) if the background handle had made
+        // Drop mistake itself for a remaining user.
+        let reopened = Chronix::open(
+            ChronixConfig::builder()
+                .data_dir(&path)
+                .maintenance_interval(Duration::ZERO)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reopened.wal_replayed_records(), 0);
+        reopened.close().unwrap();
+        drop(background);
     }
 }

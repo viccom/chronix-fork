@@ -500,6 +500,12 @@ impl WalWriter {
         state.sync_in_progress = true;
         drop(state);
 
+        // Give concurrent writers a short window to append to the same
+        // BufWriter before this leader flushes it. Zero is the upstream path.
+        if !self.config.group_commit_delay.is_zero() {
+            std::thread::sleep(self.config.group_commit_delay);
+        }
+
         // Perform the actual flush + fsync under the write lock.
         let result = (|| -> Result<u64, WalError> {
             let mut inner = self.inner.lock();
@@ -1695,6 +1701,39 @@ mod tests {
         seqs.sort_unstable();
         seqs.dedup();
         assert_eq!(seqs.len(), num_threads * writes_per_thread);
+    }
+
+    #[test]
+    fn group_commit_delay_keeps_acknowledged_records() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = TempDir::new().unwrap();
+        let config = WalConfig {
+            fsync_policy: FsyncPolicy::PerBatch,
+            group_commit_delay: Duration::from_millis(1),
+            ..test_config()
+        };
+        let writer = Arc::new(WalWriter::open(dir.path(), config).unwrap());
+
+        let handles: Vec<_> = (0..8)
+            .map(|thread_index| {
+                let writer = Arc::clone(&writer);
+                thread::spawn(move || {
+                    for record in 0..20 {
+                        let payload = format!("t{thread_index}_w{record}");
+                        writer.append_durable(payload.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        writer.sync().unwrap();
+        let records = crate::wal::replay_all(dir.path()).unwrap();
+        assert_eq!(records.len(), 8 * 20);
     }
 
     #[test]
