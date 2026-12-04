@@ -85,10 +85,12 @@ the wall, because the block is *duration of a compaction pass*, not size.
 | Read saturated, **50 conc**, closed-loop, final c4 dataset | 434,831 rows/s (340.3 QPS), p50 140 ms, p99 312 ms |
 | Read+write mixed: 200 QPS@50 + 100k/s×50 write, **10 min** on the 180M-point DB | GATE2 PASS 195,377 rows/s, read p50 70ms / p99 352ms, write_errors 0, read errors 0 |
 | Read+write mixed: 200 QPS@50 + 100k/s×50 write, **30 min** on a 360M-point DB copy, c4 + 5 ms | Write PASS 180,033,500 pts / **99,990/s**, 0 err, 0 rejected; read **226,466 rows/s**; requested 200 QPS, achieved **178.7 QPS**, p99 **514 ms**, p999 664 ms — mixed SLA missed; segments 6,563→12,372; RSS ~5.3 GiB |
+| Controlled 5-min mixed A/B, same 12k-segment copy | baseline 177.6 QPS / p99 537.5 ms / 225.4k rows/s; **+measurement index** 179.1 / 508.1 / 227.2k; **+batch registration (c4)** 182.7 / 491.4 / 231.9k; **+c8/c8** 184.4 / 492.2 / 234.0k; all writes ~100k/s, 0 rejected |
+| 30-min mixed from a 15k-segment state (stress, not clean-start) | 170.3 QPS / p99 573.2 ms / **215.8k rows/s**; writes 180,025,500 / **99,985/s**, 0 err, 0 rejected; segments 15,003→16,093; RSS ~5.8 GiB |
 | kill -9 PerBatch (989 ACKed batches) | PASS, all complete after WAL replay |
 | Retention/compaction (scaled) | PASS, directory shrinks, recent reads intact |
 | chronix lib tests | 291 passed, 3 ignored |
-| chronix-engine tests | 365 passed |
+| chronix-engine tests | 363 unit + 4 integration passed |
 | chronix-core tests | 245 passed |
 | full `chronix` suite, default features (lib + 59 integration binaries) | **745 passed, 0 failed, 3 ignored** |
 | `cargo fmt --all --check` + `clippy -D warnings` (core/engine/chronix, all targets) | clean |
@@ -127,10 +129,11 @@ the read-only gate.
 ## Residuals / not done here
 
 - 30-min **mixed** read+write soak is done: write rate and returned records/s
-  pass, but the combined 200 QPS + p99 < 500 ms requirement does not (178.7 QPS,
-  p99 514 ms). It also left **12,372 segments** (up from 6,563) and RSS ~5.3 GiB.
-  The next tuning targets are the catalog scan, flush registration, compaction
-  scheduling and query admission, in that order.
+  pass, but the combined 200 QPS + p99 < 500 ms requirement does not. The
+  controlled 5-min A/B improved p99 from 537 ms to 491 ms and QPS from 177.6 to
+  184.4, but a 30-min run that started from 15k segments still degraded to
+  170.3 QPS / p99 573 ms. **Segment growth/flush explosion**, not catalog scans,
+  is now the dominant long-run boundary.
 - 50 writer threads at a **50 ms / 100-point** cadence need
   `group_commit_delay=5ms` and `compaction_concurrency=4` on this disk. Without
   them the same workload is 93.6k/s.
@@ -144,45 +147,48 @@ the read-only gate.
 - Fork is pinned by path/commit; rebase on upstream and re-run the 3-OS matrix + the
   full gate set on every Chronix version bump.
 
-## Next tuning priorities (source-level, not yet implemented)
+## Next tuning priorities (source-level)
 
-1. **Per-measurement catalog index.** `SegmentCatalog` is keyed by shard, and
-   `active_segments_for_measurement()` scans every segment in every shard
-   (`crates/chronix-engine/src/index/catalog.rs:556`). At 12k global segments,
-   every query and every flush's overlap check pays an O(all segments) scan
-   under the catalog read lock. A secondary `measurement -> segment ids` index
-   makes it O(segments for that measurement), the single highest-leverage fix
-   for the mixed p99.
-2. **Batch catalog/bloom registration.** `register_flushed()` takes the catalog
-   write lock once per segment (`crates/chronix/src/db/lifecycle.rs:1429`) and
-   the bloom write lock once per segment (`:1500`); a 1000-measurement flush
-   therefore performs 1000 lock acquisitions. Register the whole flush result
-   in one catalog/bloom transaction. Also avoid calling
-   `detect_segment_overlaps()` per measurement when it re-scans the catalog.
-3. **Compaction scheduling and policy.** The picker is hybrid TWCS + size-tiered
+**Implemented since the first P0 pass (commits `2734edc`, `4259155`):**
+
+1. **Per-measurement catalog index.** `SegmentCatalog` now keeps a derived
+   `measurement -> segments` index, so `active_segments_for_measurement()` no
+   longer scans all shards. Controlled p99: 537.5→508.1 ms.
+2. **Batch catalog/bloom registration.** A flush now reserves IDs once, appends
+   all catalog entries with one manifest fsync (`add_segments`), indexes blooms
+   under one lock, and checks overlaps under one catalog read lock. Controlled
+   p99: 508.1→491.4 ms; full `chronix` suite and kill -9 re-verified.
+
+**Still open, in priority order:**
+
+1. **Flush segment explosion / segment coalescing.** Every flush writes one
+   segment per measurement: 1,000 measurements means 1,000 new segments per
+   flush. The compaction pass then merges whole `(shard, measurement)` groups;
+   under sustained 50-writer load it does not reach an equilibrium (15k→16k
+   segments in the 30-min stress). Larger flush thresholds, multi-flush segment
+   packing, or bounded incremental compaction are the likely fixes.
+2. **Compaction scheduling and policy.** The picker is hybrid TWCS + size-tiered
    with 4/4 thresholds (`crates/chronix-engine/src/compaction/picker.rs:110`);
-   c4 still fell behind under 50 writes + 50 reads. Tune the count/size
-   thresholds, compaction concurrency and write-amplification budget, and give
-   flush/compaction an I/O priority/yield policy so read latency does not spike
-   during a merge burst. Bound segments per `(shard, measurement)` explicitly.
-4. **Query admission and projection.** Cap in-flight queries at the adapter
+   c8/c8 improved 5-min QPS only marginally. Tune the thresholds, write-amplify
+   budget and pass duration; avoid a full 1,000-task pass under live reads.
+3. **Query admission and projection.** Cap in-flight queries at the adapter
    (semaphore) and use `Parallelism::Serial` or a small fixed thread count;
-   50 readers × parallelism 2 already oversubscribes the 16-core box. Read only
-   the value column(s) the series can actually use instead of `SELECT *`, and
-   add a SQL plan cache keyed by metric/agg/time shape.
-5. **Adaptive WAL group commit.** The current 5 ms delay is a fixed sleep before
+   a qp=1 probe was slightly worse (181.0 QPS), so do not change this blindly.
+   Read only the value column(s) the series can actually use instead of
+   `SELECT *`, and add a SQL plan cache keyed by metric/agg/time shape.
+4. **Adaptive WAL group commit.** The current 5 ms delay is a fixed sleep before
    the fsync leader (`crates/chronix-engine/src/wal/writer.rs:505`). It works at
    1,000 batches/s but adds 5 ms to every low-rate batch. Make it a maximum wait
    that ends as soon as a pending writer arrives (or skip it when alone), and
    consider `sync_data` where metadata durability permits.
-6. **Memory profiles.** 4 GiB accounted memory is proven; 256 MiB is not.
+5. **Memory profiles.** 4 GiB accounted memory is proven; 256 MiB is not.
    Benchmark 512 MiB/1 GiB profiles, or raise the documented minimum, and report
    RSS separately from accounted memory (mixed RSS was ~5.3 GiB).
-7. **Native three-OS runtime.** Windows currently compiles because `madvise` is
+6. **Native three-OS runtime.** Windows currently compiles because `madvise` is
    compiled out; it loses read prefetch hints. Add Windows `PrefetchVirtualMemory`
    (or accept/document the no-op), and run the gate on native Windows/macOS CI,
    not only cross-compilation.
-8. **Long-run capacity.** 360M points occupied ~388 MiB (~1.08 B/point) after
+7. **Long-run capacity.** 360M points occupied ~388 MiB (~1.08 B/point) after
    compaction; 100k/s for 30 days is ~259B points, so retention, compression and
    compaction throughput must be part of the deployment envelope. Run a 6h/24h
    soak and measure write amplification and segment-count equilibrium.
