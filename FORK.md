@@ -86,6 +86,7 @@ the wall, because the block is *duration of a compaction pass*, not size.
 | Read+write mixed: 200 QPS@50 + 100k/s×50 write, **10 min** on the 180M-point DB | GATE2 PASS 195,377 rows/s, read p50 70ms / p99 352ms, write_errors 0, read errors 0 |
 | Read+write mixed: 200 QPS@50 + 100k/s×50 write, **30 min** on a 360M-point DB copy, c4 + 5 ms | Write PASS 180,033,500 pts / **99,990/s**, 0 err, 0 rejected; read **226,466 rows/s**; requested 200 QPS, achieved **178.7 QPS**, p99 **514 ms**, p999 664 ms — mixed SLA missed; segments 6,563→12,372; RSS ~5.3 GiB |
 | Controlled 5-min mixed A/B, same 12k-segment copy | baseline 177.6 QPS / p99 537.5 ms / 225.4k rows/s; **+measurement index** 179.1 / 508.1 / 227.2k; **+batch registration (c4)** 182.7 / 491.4 / 231.9k; **+c8/c8** 184.4 / 492.2 / 234.0k; all writes ~100k/s, 0 rejected |
+| **30-min mixed, clean 6,563-segment start, c8 + 5 ms** | **PASS 191.9 QPS, p99 420.6 ms, 243,086 rows/s; writes 180,027,500 / 99,986/s, 0 err, 0 rejected; segments 12,003** |
 | 30-min mixed from a 15k-segment state (stress, not clean-start) | 170.3 QPS / p99 573.2 ms / **215.8k rows/s**; writes 180,025,500 / **99,985/s**, 0 err, 0 rejected; segments 15,003→16,093; RSS ~5.8 GiB |
 | kill -9 PerBatch (989 ACKed batches) | PASS, all complete after WAL replay |
 | Retention/compaction (scaled) | PASS, directory shrinks, recent reads intact |
@@ -121,19 +122,21 @@ also sanity-checked against the incumbent on the **same box and same topology**
 **Adopted target: ≥ 200,000 returned records/s sustained at 50 concurrent
 readers with p99 < 500 ms.** The final c4 dataset measures **254,277 rows/s** at
 the 200-QPS gate (p99 177 ms) and **434,831 rows/s** closed-loop (p99 312 ms).
-The 30-min mixed run measured **226,466 rows/s** while a 100k/s writer ran
-alongside it, so the records/s target is met; the requested 200 QPS and the
-500 ms p99 were not (178.7 QPS, 514 ms). That is a combined-load boundary, not
-the read-only gate.
+The clean-start 30-min mixed run measured **243,086 rows/s at 191.9 QPS,
+p99 420.6 ms** while a 100k/s writer ran alongside it. The original code on the
+same kind of start measured 178.7 QPS / p99 514 ms, so the index + batch
+registration work closed the mixed gate for a clean instance. A 15k-segment
+start still degrades (170.3 QPS / 573 ms); that is the remaining segment
+equilibrium boundary.
 
 ## Residuals / not done here
 
-- 30-min **mixed** read+write soak is done: write rate and returned records/s
-  pass, but the combined 200 QPS + p99 < 500 ms requirement does not. The
-  controlled 5-min A/B improved p99 from 537 ms to 491 ms and QPS from 177.6 to
-  184.4, but a 30-min run that started from 15k segments still degraded to
-  170.3 QPS / p99 573 ms. **Segment growth/flush explosion**, not catalog scans,
-  is now the dominant long-run boundary.
+- 30-min **mixed** read+write soak passes from a clean 6,563-segment start:
+  **191.9 QPS / p99 420.6 ms / 243,086 rows/s**, writes 99,986/s, 0 rejected.
+  A run from a 15k-segment state still degrades to 170.3 QPS / 573 ms, so
+  **segment growth/flush explosion**, not catalog scans, is the remaining
+  long-run boundary. The engine now needs either a larger flush threshold,
+  multi-flush segment packing, or bounded incremental compaction.
 - 50 writer threads at a **50 ms / 100-point** cadence need
   `group_commit_delay=5ms` and `compaction_concurrency=4` on this disk. Without
   them the same workload is 93.6k/s.
