@@ -1369,9 +1369,7 @@ impl super::Chronix {
             Ok(results) => {
                 let flushed_measurements: HashSet<&str> =
                     results.iter().map(|r| r.measurement.as_str()).collect();
-                for m in flushed_measurements {
-                    self.detect_segment_overlaps(m);
-                }
+                self.detect_segment_overlaps_batch(&flushed_measurements);
                 let shard_label = shard_id.to_string();
                 histogram!("chronix_flush_shard_duration_seconds", "shard" => shard_label.clone())
                     .record(shard_flush_start.elapsed().as_secs_f64());
@@ -1391,8 +1389,18 @@ impl super::Chronix {
     /// Register freshly written segments: catalog entry, metadata cache,
     /// series sidecar, bloom and tag index.
     fn register_flushed(&self, shard_id: ShardId, results: &[FlushResult]) -> Result<()> {
+        if results.is_empty() {
+            return Ok(());
+        }
         let segments_dir = self.segments_dir();
-        for result in results {
+        // One reservation for the whole flush: IDs are unique across
+        // concurrent flushes, and a failed write only leaves an ID gap.
+        let segment_ids = {
+            let mut catalog = self.catalog.write();
+            catalog.reserve_segment_ids(results.len())
+        };
+        let mut entries = Vec::with_capacity(results.len());
+        for (result, &segment_id) in results.iter().zip(&segment_ids) {
             let meta = &result.segment_meta;
             // The writer is handed an absolute path and the catalog stores a
             // relative one, so this is the one place the two meet. A segment
@@ -1437,29 +1445,31 @@ impl super::Chronix {
                 })
                 .collect();
 
-            let segment_id = {
-                let mut catalog = self.catalog.write();
-                let seg_id = catalog.next_segment_id();
-                catalog.add_segment(SegmentCatalogEntry {
-                    segment_id: seg_id,
-                    shard_id,
-                    measurement: result.measurement.clone(),
-                    file: segment_file,
-                    min_timestamp: meta.min_timestamp,
-                    max_timestamp: meta.max_timestamp,
-                    row_count: meta.row_count,
-                    series_count: meta.series_count,
-                    byte_size: meta.byte_size,
-                    row_group_count: meta.row_group_count,
-                    column_count: meta.column_count,
-                    column_stats: col_stats,
-                    state: SegmentState::Active,
-                })?;
-                seg_id
-            };
+            entries.push(SegmentCatalogEntry {
+                segment_id,
+                shard_id,
+                measurement: result.measurement.clone(),
+                file: segment_file,
+                min_timestamp: meta.min_timestamp,
+                max_timestamp: meta.max_timestamp,
+                row_count: meta.row_count,
+                series_count: meta.series_count,
+                byte_size: meta.byte_size,
+                row_group_count: meta.row_group_count,
+                column_count: meta.column_count,
+                column_stats: col_stats,
+                state: SegmentState::Active,
+            });
+        }
 
-            {
-                let mut blooms = self.blooms.write();
+        {
+            let mut catalog = self.catalog.write();
+            catalog.add_segments(entries)?;
+        }
+
+        {
+            let mut blooms = self.blooms.write();
+            for (result, &segment_id) in results.iter().zip(&segment_ids) {
                 Self::index_series_keys(
                     &mut blooms,
                     &self.tag_index,
@@ -1484,14 +1494,30 @@ impl super::Chronix {
     /// overlap detected.  Returns the number of overlapping segment
     /// pairs found.
     pub(super) fn detect_segment_overlaps(&self, measurement: &str) -> usize {
-        let mut segments: Vec<(chronix_core::SegmentId, i64, i64)> = {
-            let catalog = self.catalog.read();
-            catalog
-                .active_segments_for_measurement(measurement)
-                .iter()
-                .map(|e| (e.segment_id, e.min_timestamp, e.max_timestamp))
-                .collect()
-        };
+        let catalog = self.catalog.read();
+        let entries = catalog.active_segments_for_measurement(measurement);
+        Self::count_segment_overlaps(measurement, &entries)
+    }
+
+    /// The same check for every measurement a flush produced, under one
+    /// catalog read lock. A 1,000-measurement flush otherwise took and
+    /// released the lock 1,000 times.
+    fn detect_segment_overlaps_batch(&self, measurements: &HashSet<&str>) -> usize {
+        let catalog = self.catalog.read();
+        measurements
+            .iter()
+            .map(|measurement| {
+                let entries = catalog.active_segments_for_measurement(measurement);
+                Self::count_segment_overlaps(measurement, &entries)
+            })
+            .sum()
+    }
+
+    fn count_segment_overlaps(measurement: &str, entries: &[&SegmentCatalogEntry]) -> usize {
+        let mut segments: Vec<(chronix_core::SegmentId, i64, i64)> = entries
+            .iter()
+            .map(|e| (e.segment_id, e.min_timestamp, e.max_timestamp))
+            .collect();
 
         if segments.len() < 2 {
             return 0;

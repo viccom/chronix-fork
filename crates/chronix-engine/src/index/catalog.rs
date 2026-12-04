@@ -500,6 +500,42 @@ impl SegmentCatalog {
         Ok(())
     }
 
+    /// Reserve a contiguous run of segment IDs without touching the manifest.
+    ///
+    /// A flush writes many segments; reserving their IDs under one catalog
+    /// lock keeps the per-segment write-lock cost out of registration. Gaps
+    /// are harmless if the subsequent write fails.
+    pub fn reserve_segment_ids(&mut self, count: usize) -> Vec<SegmentId> {
+        (0..count).map(|_| self.next_segment_id()).collect()
+    }
+
+    /// Add a whole flush's segments with one manifest sync.
+    ///
+    /// The per-segment `add_segment` path fsyncs once per segment, which is
+    /// 1,000 fsyncs for a 1,000-measurement flush. Registration is one
+    /// transition, so it gets one sync and one in-memory update pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be written.
+    pub fn add_segments(&mut self, entries: Vec<SegmentCatalogEntry>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.in_one_sync(|catalog| {
+            for entry in &entries {
+                catalog.append_manifest(&ManifestEntry::AddSegment(entry.clone()))?;
+            }
+            Ok(())
+        })?;
+        for entry in entries {
+            self.upsert_measurement_index(&entry);
+            self.segments.entry(entry.shard_id).or_default().push(entry);
+        }
+        self.maybe_snapshot();
+        Ok(())
+    }
+
     /// Rebuild the derived measurement index from the shard-keyed store.
     fn rebuild_measurement_index(&mut self) {
         self.by_measurement.clear();
@@ -2005,6 +2041,52 @@ mod tests {
             .map(|e| e.segment_id.0)
             .collect();
         assert_eq!(live, vec![99], "only the compaction output survives");
+    }
+
+    /// A flush registers 1,000 measurement segments as one transition: one
+    /// manifest fsync, one catalog mutation pass, one measurement-index
+    /// update pass. The per-segment path is still available for single adds.
+    #[test]
+    fn a_flush_batch_costs_one_manifest_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let before = catalog.manifest_syncs();
+        let ids = catalog.reserve_segment_ids(3);
+        let entries: Vec<SegmentCatalogEntry> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let mut entry = test_entry(id.0, 0, i as i64 * 100, i as i64 * 100 + 50);
+                if i == 2 {
+                    entry.measurement = "mem".to_string();
+                }
+                entry
+            })
+            .collect();
+        catalog.add_segments(entries).unwrap();
+
+        assert_eq!(
+            catalog.manifest_syncs() - before,
+            1,
+            "one flush is one durability transition"
+        );
+        assert_eq!(catalog.segment_count(), 3);
+        assert_eq!(
+            catalog
+                .active_segments_for_measurement("cpu")
+                .iter()
+                .map(|e| e.segment_id)
+                .collect::<Vec<_>>(),
+            [ids[0], ids[1]]
+        );
+        assert_eq!(
+            catalog
+                .active_segments_for_measurement("mem")
+                .iter()
+                .map(|e| e.segment_id)
+                .collect::<Vec<_>>(),
+            [ids[2]]
+        );
     }
 
     /// A delete is one fsync, not one per tombstone.
