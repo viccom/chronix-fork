@@ -229,6 +229,17 @@ pub struct DeclaredRecord {
 pub struct SegmentCatalog {
     /// Segments organized by shard.
     segments: BTreeMap<ShardId, Vec<SegmentCatalogEntry>>,
+    /// Read-side index: measurement -> its segments.
+    ///
+    /// `segments` is keyed by shard because flush and compaction operate per
+    /// shard, but every query filters by measurement. Scanning all shards on
+    /// each query made catalog read cost grow with the whole database (12k
+    /// segments in the 30-minute mixed POC), so this index keeps the query
+    /// path proportional to the measurement instead. Entries are cloned;
+    /// mutations update both copies.
+    by_measurement: HashMap<String, Vec<SegmentCatalogEntry>>,
+    /// Reverse lookup for keeping `by_measurement` in sync on remove/replay.
+    segment_measurement: HashMap<SegmentId, String>,
     /// Measurement schemas.
     schemas: HashMap<String, MeasurementSchema>,
     /// Tombstones recorded by deletes.
@@ -344,6 +355,8 @@ impl SegmentCatalog {
 
         Ok(Self {
             segments: BTreeMap::new(),
+            by_measurement: HashMap::new(),
+            segment_measurement: HashMap::new(),
             schemas: HashMap::new(),
             tombstones: TombstoneSet::new(),
             wal_floor: 0,
@@ -419,6 +432,8 @@ impl SegmentCatalog {
             );
             Self {
                 segments: snapshot.segments,
+                by_measurement: HashMap::new(),
+                segment_measurement: HashMap::new(),
                 schemas: snapshot.schemas,
                 tombstones: snapshot.tombstones,
                 wal_floor: snapshot.wal_floor,
@@ -437,6 +452,8 @@ impl SegmentCatalog {
         } else {
             Self {
                 segments: BTreeMap::new(),
+                by_measurement: HashMap::new(),
+                segment_measurement: HashMap::new(),
                 schemas: HashMap::new(),
                 tombstones: TombstoneSet::new(),
                 wal_floor: 0,
@@ -453,6 +470,11 @@ impl SegmentCatalog {
                 manifest_syncs: 0,
             }
         };
+
+        // The index is derived, not persisted: rebuild it before replaying
+        // the manifest log, whose AddSegment/RemoveSegment entries keep it
+        // current from there.
+        catalog.rebuild_measurement_index();
 
         // Replay manifest WAL
         if wal_path.exists() {
@@ -471,10 +493,68 @@ impl SegmentCatalog {
         let manifest_entry = ManifestEntry::AddSegment(entry.clone());
         self.append_manifest(&manifest_entry)?;
 
+        self.upsert_measurement_index(&entry);
         self.segments.entry(entry.shard_id).or_default().push(entry);
 
         self.maybe_snapshot();
         Ok(())
+    }
+
+    /// Rebuild the derived measurement index from the shard-keyed store.
+    fn rebuild_measurement_index(&mut self) {
+        self.by_measurement.clear();
+        self.segment_measurement.clear();
+        let entries: Vec<SegmentCatalogEntry> = self.segments.values().flatten().cloned().collect();
+        for entry in &entries {
+            self.upsert_measurement_index(entry);
+        }
+    }
+
+    /// Insert or replace one entry in the derived measurement index.
+    ///
+    /// Replacing rather than pushing is what makes manifest replay of an
+    /// `AddSegment` that only changes `state` idempotent: the old copy is
+    /// removed first, so a segment never appears twice.
+    fn upsert_measurement_index(&mut self, entry: &SegmentCatalogEntry) {
+        let id = entry.segment_id;
+        if let Some(previous) = self
+            .segment_measurement
+            .insert(id, entry.measurement.clone())
+        {
+            let empty = if previous != entry.measurement {
+                if let Some(entries) = self.by_measurement.get_mut(&previous) {
+                    entries.retain(|e| e.segment_id != id);
+                    entries.is_empty()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if empty {
+                self.by_measurement.remove(&previous);
+            }
+        }
+        let entries = self
+            .by_measurement
+            .entry(entry.measurement.clone())
+            .or_default();
+        entries.retain(|e| e.segment_id != id);
+        entries.push(entry.clone());
+    }
+
+    /// Remove one segment from the derived measurement index.
+    fn remove_from_measurement_index(&mut self, entry: &SegmentCatalogEntry) {
+        self.segment_measurement.remove(&entry.segment_id);
+        let empty = if let Some(entries) = self.by_measurement.get_mut(&entry.measurement) {
+            entries.retain(|e| e.segment_id != entry.segment_id);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.by_measurement.remove(&entry.measurement);
+        }
     }
 
     /// Remove a segment from the catalog by its ID.
@@ -491,6 +571,7 @@ impl SegmentCatalog {
         for entries in self.segments.values_mut() {
             if let Some(pos) = entries.iter().position(|e| e.segment_id == segment_id) {
                 let removed = entries.remove(pos);
+                self.remove_from_measurement_index(&removed);
                 self.maybe_snapshot();
                 return Ok(Some(removed));
             }
@@ -533,6 +614,9 @@ impl SegmentCatalog {
         updated_entry.state = SegmentState::SoftDeleted {
             deleted_at_ms: now_ms,
         };
+        let measurement_key = updated_entry.measurement.clone();
+        let segment_id = updated_entry.segment_id;
+        let new_state = updated_entry.state.clone();
         let manifest_entry = ManifestEntry::AddSegment(updated_entry);
         self.append_manifest(&manifest_entry)?;
 
@@ -541,6 +625,11 @@ impl SegmentCatalog {
             entries[idx].state = SegmentState::SoftDeleted {
                 deleted_at_ms: now_ms,
             };
+        }
+        if let Some(entries) = self.by_measurement.get_mut(&measurement_key)
+            && let Some(entry) = entries.iter_mut().find(|e| e.segment_id == segment_id)
+        {
+            entry.state = new_state;
         }
         Ok(true)
     }
@@ -557,11 +646,15 @@ impl SegmentCatalog {
         if self.pending_measurement_drops.contains_key(measurement) {
             return Vec::new();
         }
-        self.segments
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|e| e.measurement == measurement && e.state == SegmentState::Active)
-            .collect()
+        self.by_measurement
+            .get(measurement)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.state == SegmentState::Active)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Segments that have been retired — taken out of every query — but
@@ -589,11 +682,10 @@ impl SegmentCatalog {
     /// Get all segments belonging to a specific measurement.
     #[must_use]
     pub fn segments_for_measurement(&self, measurement: &str) -> Vec<&SegmentCatalogEntry> {
-        self.segments
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|e| e.measurement == measurement)
-            .collect()
+        self.by_measurement
+            .get(measurement)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default()
     }
 
     /// Get the total number of segments.
@@ -656,7 +748,27 @@ impl SegmentCatalog {
             })
             .sum();
 
-        entries + schemas + self.tombstones.len() * std::mem::size_of::<u64>() * 4
+        // The measurement index duplicates the entries so reads do not scan
+        // every shard. Count its vector and name storage; per-entry heap
+        // (measurement/file/column strings) is already charged once above and
+        // is not repeated here, which keeps this a conservative estimate.
+        let measurement_index: usize = self
+            .by_measurement
+            .iter()
+            .map(|(name, entries)| {
+                name.capacity() + entries.capacity() * std::mem::size_of::<SegmentCatalogEntry>()
+            })
+            .sum();
+        let reverse_index: usize = self
+            .segment_measurement
+            .len()
+            .saturating_mul(std::mem::size_of::<SegmentId>() + std::mem::size_of::<String>());
+
+        entries
+            + measurement_index
+            + reverse_index
+            + schemas
+            + self.tombstones.len() * std::mem::size_of::<u64>() * 4
     }
     /// Shards holding at least one active segment.
     ///
@@ -1331,6 +1443,7 @@ impl SegmentCatalog {
                 if seg.segment_id.0 >= self.next_segment_id {
                     self.next_segment_id = seg.segment_id.0 + 1;
                 }
+                self.upsert_measurement_index(&seg);
                 // Dedup: remove any existing entry with the same segment_id
                 // before pushing. This handles WAL replay of soft_delete_segment
                 // which re-adds segments with updated state.
@@ -1339,8 +1452,27 @@ impl SegmentCatalog {
                 shard_entries.push(seg);
             }
             ManifestEntry::RemoveSegment(id) => {
+                let id = SegmentId(id);
+                if let Some(measurement) = self.segment_measurement.remove(&id) {
+                    let empty = if let Some(entries) = self.by_measurement.get_mut(&measurement) {
+                        entries.retain(|e| e.segment_id != id);
+                        entries.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        self.by_measurement.remove(&measurement);
+                    }
+                } else {
+                    // A manifest written by an older version, or a corrupted
+                    // log, may not have the reverse entry. Fall back to a
+                    // full scan so replay still converges on the right state.
+                    for entries in self.by_measurement.values_mut() {
+                        entries.retain(|e| e.segment_id != id);
+                    }
+                }
                 for entries in self.segments.values_mut() {
-                    entries.retain(|e| e.segment_id.0 != id);
+                    entries.retain(|e| e.segment_id != id);
                 }
             }
             ManifestEntry::SetSchema(schema) => {
@@ -2144,6 +2276,77 @@ mod tests {
 
         let all = catalog.all_segments();
         assert_eq!(all.len(), 3);
+    }
+
+    /// The query-side measurement index must stay identical to a full scan
+    /// through add / soft-delete / remove / compaction / reopen. A stale
+    /// index would silently hide segments from queries, so this asserts the
+    /// observable IDs rather than the internal map.
+    #[test]
+    fn measurement_index_tracks_every_mutation() {
+        fn named(
+            id: u64,
+            shard: i64,
+            measurement: &str,
+            min_ts: i64,
+            max_ts: i64,
+        ) -> SegmentCatalogEntry {
+            let mut entry = test_entry(id, shard, min_ts, max_ts);
+            entry.measurement = measurement.to_string();
+            entry
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            catalog.add_segment(named(1, 0, "cpu", 100, 200)).unwrap();
+            catalog.add_segment(named(2, 0, "cpu", 300, 400)).unwrap();
+            catalog.add_segment(named(3, 1, "mem", 100, 200)).unwrap();
+            catalog.add_segment(named(4, 1, "mem", 300, 400)).unwrap();
+
+            let ids = |entries: Vec<&SegmentCatalogEntry>| -> Vec<u64> {
+                entries.iter().map(|e| e.segment_id.0).collect()
+            };
+            assert_eq!(ids(catalog.active_segments_for_measurement("cpu")), [1, 2]);
+            assert_eq!(ids(catalog.active_segments_for_measurement("mem")), [3, 4]);
+            assert!(catalog.active_segments_for_measurement("disk").is_empty());
+
+            catalog.soft_delete_segment(SegmentId(1), 0).unwrap();
+            assert_eq!(ids(catalog.active_segments_for_measurement("cpu")), [2]);
+            assert_eq!(catalog.segments_for_measurement("cpu").len(), 2);
+
+            catalog.remove_segment(SegmentId(2)).unwrap();
+            assert!(catalog.active_segments_for_measurement("cpu").is_empty());
+            assert_eq!(
+                catalog.segments_for_measurement("cpu").len(),
+                1,
+                "the soft-deleted cpu segment remains until GC"
+            );
+
+            catalog
+                .complete_compaction(
+                    named(99, 1, "mem", 100, 400),
+                    &[SegmentId(3), SegmentId(4)],
+                    0,
+                )
+                .unwrap();
+            assert_eq!(ids(catalog.active_segments_for_measurement("mem")), [99]);
+            assert_eq!(
+                catalog.segment_count(),
+                4,
+                "cpu1 + two soft-deleted mem inputs + the mem output"
+            );
+        }
+
+        let reopened = SegmentCatalog::open(dir.path()).unwrap();
+        assert!(reopened.active_segments_for_measurement("cpu").is_empty());
+        let live: Vec<u64> = reopened
+            .active_segments_for_measurement("mem")
+            .iter()
+            .map(|e| e.segment_id.0)
+            .collect();
+        assert_eq!(live, [99], "replay rebuilds the same index");
+        assert_eq!(reopened.segments_for_measurement("mem").len(), 3);
     }
 
     #[test]
