@@ -57,6 +57,8 @@ pub struct ChronixExec {
     /// and potential schema introspection at execution time.
     _schema: SchemaRef,
     projected_schema: SchemaRef,
+    /// Projection columns requested by DataFusion, if any.
+    projection: Vec<String>,
     time_start: i64,
     time_end: i64,
     tag_filters: Vec<(String, String)>,
@@ -98,6 +100,15 @@ impl ChronixExec {
             })?),
             None => schema.clone(),
         };
+        let projection_columns = projection
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|index| schema.fields().get(*index))
+                    .map(|field| field.name().clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let properties = plan_properties(&projected_schema, false);
 
@@ -106,6 +117,7 @@ impl ChronixExec {
             measurement,
             _schema: schema,
             projected_schema,
+            projection: projection_columns,
             time_start,
             time_end,
             tag_filters,
@@ -124,6 +136,7 @@ impl ChronixExec {
             measurement: self.measurement.clone(),
             _schema: self._schema.clone(),
             projected_schema: self.projected_schema.clone(),
+            projection: self.projection.clone(),
             time_start: self.time_start,
             time_end: self.time_end,
             tag_filters: self.tag_filters.clone(),
@@ -133,6 +146,11 @@ impl ChronixExec {
             properties: plan_properties(&self.projected_schema, descending),
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_columns(&self) -> &[String] {
+        &self.projection
     }
 }
 
@@ -292,6 +310,7 @@ impl ExecutionPlan for ChronixExec {
         let descending = self.descending;
         let schema = self.projected_schema.clone();
         let stream_schema = self.projected_schema.clone();
+        let projection = self.projection.clone();
 
         // Contradictory bounds — `_time > X AND _time < Y` with `Y <= X` —
         // describe an empty set, which in SQL is no rows rather than an
@@ -321,6 +340,10 @@ impl ExecutionPlan for ChronixExec {
                 builder = builder.tag(key, value);
             }
             builder = builder.range(time_start, time_end);
+            if !projection.is_empty() {
+                let projection_refs: Vec<&str> = projection.iter().map(String::as_str).collect();
+                builder = builder.fields(&projection_refs);
+            }
             let mut plan = builder.build()?;
             // Inject zone-map field predicates from SQL pushdown.
             chronix_query::plan::set_field_predicates(&mut plan, field_predicates);
@@ -335,7 +358,9 @@ impl ExecutionPlan for ChronixExec {
                 };
             }
 
-            let mut stream = db.execute_iter(&plan)?;
+            let mut stream = db
+                .execute_iter(&plan)?
+                .with_max_total_bytes(db.config().max_query_result_bytes);
             if descending {
                 stream = stream.descending();
             }
@@ -613,6 +638,36 @@ mod tests {
             .unwrap();
         let db = Arc::new(Chronix::open(config).unwrap());
         (db, dir)
+    }
+
+    #[test]
+    fn projection_columns_are_carried_into_the_scan() {
+        let (db, _dir) = open_test_db();
+        let key = SeriesKey::new("cpu", crate::tags! { "host" => "a" }).unwrap();
+        let point = Point::new(
+            key,
+            crate::fields! { "usage" => 1.0_f64, "status" => 2.0_f64 },
+            1_000_000,
+        )
+        .unwrap();
+        db.insert(&point).unwrap();
+
+        let schema =
+            super::super::provider::measurement_schema_to_arrow(&db.schema("cpu").unwrap());
+        let usage = schema.index_of("usage").unwrap();
+        let exec = ChronixExec::new(
+            db,
+            "cpu".to_string(),
+            schema,
+            Some(&[usage]),
+            i64::MIN,
+            i64::MAX,
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(exec.projection_columns(), &["usage".to_string()]);
     }
 
     #[test]

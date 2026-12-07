@@ -28,7 +28,7 @@ use crate::segment::writer::{SegmentMeta, SegmentWriter, SegmentWriterConfig};
 use chronix_core::types::Point;
 
 use crate::memtable::error::{MemtableError, Result};
-use crate::memtable::memtable::Memtable;
+use crate::memtable::memtable::{MeasurementBatch, Memtable};
 
 /// Configuration for the flush controller.
 #[derive(Debug, Clone)]
@@ -180,6 +180,19 @@ impl FlushController {
         self.frozen.read().len()
     }
 
+    /// Estimated heap bytes held by frozen memtables waiting for flush.
+    ///
+    /// The active memtable is intentionally excluded: this is the half that
+    /// coexists with the Arrow copy during a flush.
+    #[must_use]
+    pub fn frozen_memory(&self) -> usize {
+        self.frozen
+            .read()
+            .iter()
+            .map(|memtable| memtable.estimated_size())
+            .sum()
+    }
+
     /// `true` when neither the active memtable nor any frozen one holds a
     /// point.
     #[must_use]
@@ -279,8 +292,7 @@ impl FlushController {
             .cloned()
             .ok_or(MemtableError::NoFrozenMemtable)?;
 
-        let batches = frozen_mt.to_record_batches();
-        if batches.is_empty() {
+        if frozen_mt.is_empty() {
             // An empty memtable has nothing to flush and nothing to lose.
             self.frozen.write().pop_front();
             return Err(MemtableError::NoFrozenMemtable);
@@ -289,116 +301,42 @@ impl FlushController {
         let max_wal_seq = frozen_mt.max_wal_seq();
         let flush_started = std::time::Instant::now();
 
-        // One flush writes one segment per measurement. Build every
-        // (measurement, row-range) job first, then write the independent
-        // segment files concurrently; registration stays serial because the
-        // catalog, bloom map and tag index are shared mutable state.
-        #[derive(Clone, Copy)]
-        struct FlushJob {
-            batch_index: usize,
-            offset: usize,
-            len: usize,
-        }
-
-        let mut jobs = Vec::new();
-        for (batch_index, mb) in batches.iter().enumerate() {
-            // Estimate compressed bytes per row from the column count and
-            // derive the number of rows that fit `target_segment_size_bytes`;
-            // a measurement wider than that is written as several segments.
-            let max_rows_per_segment = estimate_max_rows(
-                mb.batch.num_columns(),
-                self.config.segment_writer_config.target_segment_size_bytes,
-                self.config.segment_writer_config.max_row_group_size,
-            );
-            let total = mb.batch.num_rows();
-            let mut offset = 0;
-            while offset < total {
-                let len = max_rows_per_segment.min(total - offset);
-                jobs.push(FlushJob {
-                    batch_index,
-                    offset,
-                    len,
-                });
-                offset += len;
-            }
-        }
-
-        // Allocate segment ids in job order, before any worker starts. The
-        // workers then write independent files, but the catalog registration
-        // order stays deterministic and matches the serial implementation.
-        let segment_paths: Vec<PathBuf> = jobs.iter().map(|_| self.next_segment_path()).collect();
-        let concurrency = self.config.flush_concurrency.max(1).min(jobs.len().max(1));
-        let next_job = AtomicUsize::new(0);
-        let results_lock: Mutex<Vec<(usize, PathBuf, FlushResult)>> =
-            Mutex::new(Vec::with_capacity(jobs.len()));
-        let errors_lock: Mutex<Vec<MemtableError>> = Mutex::new(Vec::new());
-        let outcome = (|| -> Result<Vec<FlushResult>> {
-            std::thread::scope(|scope| {
-                for _ in 0..concurrency {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next_job.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = jobs.get(index) else {
-                                break;
-                            };
-                            let mb = &batches[job.batch_index];
-                            let slice = mb.batch.slice(job.offset, job.len);
-                            let segment_path = &segment_paths[index];
-                            let result = (|| -> Result<FlushResult> {
-                                let mut writer = SegmentWriter::new(
-                                    segment_path,
-                                    self.config.segment_writer_config.clone(),
-                                )?;
-                                let segment_meta = writer.finalize_batch(
-                                    &slice,
-                                    &mb.measurement,
-                                    &mb.tag_columns,
-                                )?;
-                                Ok(FlushResult {
-                                    measurement: mb.measurement.clone(),
-                                    series_keys: segment_meta.series_keys.clone(),
-                                    segment_meta,
-                                    max_wal_seq,
-                                    points_flushed: job.len,
-                                })
-                            })();
-                            match result {
-                                Ok(result) => {
-                                    results_lock
-                                        .lock()
-                                        .push((index, segment_path.clone(), result))
-                                }
-                                Err(error) => {
-                                    let _ = std::fs::remove_file(segment_path);
-                                    errors_lock.lock().push(error);
-                                }
-                            }
-                        }
-                    });
-                }
+        // Build only `flush_concurrency` measurement batches at a time. The
+        // old all-at-once `to_record_batches()` held every measurement's
+        // Arrow builders and finished columns beside the memtable, doubling
+        // the flush peak. Each chunk is written and dropped before the next
+        // is materialised.
+        let mut written: Vec<(PathBuf, FlushResult)> = Vec::new();
+        let outcome =
+            frozen_mt.for_each_measurement_batch(self.config.flush_concurrency.max(1), |batches| {
+                let chunk = self.write_batch_chunk(&batches, max_wal_seq)?;
+                written.extend(chunk);
+                Ok(())
             });
-
-            let errors = errors_lock.into_inner();
-            let mut pairs = results_lock.into_inner();
-            if let Some(error) = errors.into_iter().next() {
-                for (_, path, _) in &pairs {
+        let outcome = match outcome {
+            Ok(()) if written.is_empty() => Err(MemtableError::Flush(
+                "measurement iteration produced no batches for a non-empty memtable".into(),
+            )),
+            Ok(()) => {
+                let (paths, results): (Vec<PathBuf>, Vec<FlushResult>) =
+                    written.into_iter().unzip();
+                match register(&results) {
+                    Ok(()) => Ok(results),
+                    Err(error) => {
+                        for path in &paths {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => {
+                for (path, _) in &written {
                     let _ = std::fs::remove_file(path);
                 }
-                return Err(error);
+                Err(error)
             }
-            pairs.sort_by_key(|(index, _, _)| *index);
-            let (written_paths, results): (Vec<PathBuf>, Vec<FlushResult>) = pairs
-                .into_iter()
-                .map(|(_, path, result)| (path, result))
-                .unzip();
-            if let Err(error) = register(&results) {
-                for path in &written_paths {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(error);
-            }
-            Ok(results)
-        })();
+        };
 
         match outcome {
             Ok(results) => {
@@ -426,6 +364,108 @@ impl FlushController {
                 Err(e)
             }
         }
+    }
+
+    /// Write one bounded chunk of measurement batches.
+    ///
+    /// One flush writes one segment per measurement, split further when a
+    /// measurement exceeds the target segment size. Segment ids are
+    /// allocated in job order before any worker starts, preserving the
+    /// deterministic catalog order. On failure every path allocated by this
+    /// chunk is removed and the frozen memtable remains at the queue head.
+    fn write_batch_chunk(
+        &self,
+        batches: &[MeasurementBatch],
+        max_wal_seq: Option<u64>,
+    ) -> Result<Vec<(PathBuf, FlushResult)>> {
+        #[derive(Clone, Copy)]
+        struct FlushJob {
+            batch_index: usize,
+            offset: usize,
+            len: usize,
+        }
+
+        let mut jobs = Vec::new();
+        for (batch_index, mb) in batches.iter().enumerate() {
+            let max_rows_per_segment = estimate_max_rows(
+                mb.batch.num_columns(),
+                self.config.segment_writer_config.target_segment_size_bytes,
+                self.config.segment_writer_config.max_row_group_size,
+            );
+            let total = mb.batch.num_rows();
+            let mut offset = 0;
+            while offset < total {
+                let len = max_rows_per_segment.min(total - offset);
+                jobs.push(FlushJob {
+                    batch_index,
+                    offset,
+                    len,
+                });
+                offset += len;
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let segment_paths: Vec<PathBuf> = jobs.iter().map(|_| self.next_segment_path()).collect();
+        let concurrency = self.config.flush_concurrency.max(1).min(jobs.len());
+        let next_job = AtomicUsize::new(0);
+        let results_lock: Mutex<Vec<(usize, PathBuf, FlushResult)>> =
+            Mutex::new(Vec::with_capacity(jobs.len()));
+        let errors_lock: Mutex<Vec<MemtableError>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                scope.spawn(|| {
+                    loop {
+                        let index = next_job.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(index) else {
+                            break;
+                        };
+                        let mb = &batches[job.batch_index];
+                        let slice = mb.batch.slice(job.offset, job.len);
+                        let segment_path = &segment_paths[index];
+                        let result = (|| -> Result<FlushResult> {
+                            let mut writer = SegmentWriter::new(
+                                segment_path,
+                                self.config.segment_writer_config.clone(),
+                            )?;
+                            let segment_meta =
+                                writer.finalize_batch(&slice, &mb.measurement, &mb.tag_columns)?;
+                            Ok(FlushResult {
+                                measurement: mb.measurement.clone(),
+                                series_keys: segment_meta.series_keys.clone(),
+                                segment_meta,
+                                max_wal_seq,
+                                points_flushed: job.len,
+                            })
+                        })();
+                        match result {
+                            Ok(result) => {
+                                results_lock
+                                    .lock()
+                                    .push((index, segment_path.clone(), result))
+                            }
+                            Err(error) => errors_lock.lock().push(error),
+                        }
+                    }
+                });
+            }
+        });
+
+        let errors = errors_lock.into_inner();
+        let mut pairs = results_lock.into_inner();
+        if let Some(error) = errors.into_iter().next() {
+            for path in &segment_paths {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        pairs.sort_by_key(|(index, _, _)| *index);
+        Ok(pairs
+            .into_iter()
+            .map(|(_, path, result)| (path, result))
+            .collect())
     }
 
     /// Scan both active and frozen memtables for a specific series.
@@ -783,6 +823,16 @@ mod tests {
     }
 
     #[test]
+    fn frozen_memory_counts_only_frozen_memtables() {
+        let dir = tempfile::tempdir().unwrap();
+        let fc = FlushController::new(test_config(dir.path()));
+        fc.insert(&make_point("a", 100, 1.0)).unwrap();
+        assert_eq!(fc.frozen_memory(), 0);
+        fc.freeze_and_swap().unwrap();
+        assert!(fc.frozen_memory() > 0);
+    }
+
+    #[test]
     fn scan_merges_active_and_frozen() {
         let dir = tempfile::tempdir().unwrap();
         let fc = FlushController::new(test_config(dir.path()));
@@ -830,6 +880,37 @@ mod tests {
         assert_eq!(result.segment_meta.row_count, 10);
 
         // Frozen slot should be cleared
+        assert!(fc.frozen_memtable().is_none());
+    }
+
+    #[test]
+    fn flush_writes_every_measurement_across_bounded_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.flush_concurrency = 2;
+        let fc = FlushController::new(config);
+
+        for measurement in ["m0", "m1", "m2", "m3", "m4"] {
+            for i in 0..4 {
+                fc.insert(&make_point_with_measurement(
+                    measurement,
+                    "a",
+                    i * 100,
+                    i as f64,
+                ))
+                .unwrap();
+            }
+        }
+
+        fc.freeze_and_swap().unwrap();
+        let results = fc.flush_frozen().unwrap();
+
+        let mut rows: BTreeMap<String, usize> = BTreeMap::new();
+        for result in results {
+            *rows.entry(result.measurement).or_default() += result.points_flushed;
+        }
+        assert_eq!(rows.len(), 5);
+        assert!(rows.values().all(|rows| *rows == 4));
         assert!(fc.frozen_memtable().is_none());
     }
 

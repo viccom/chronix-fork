@@ -30,7 +30,7 @@ pub use stream::BatchStream;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::{DashMap, DashSet};
 use fs2::FileExt;
@@ -38,6 +38,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::lock_order::{BloomsLock, CatalogLock, RollupRegistryLock, TombstonesLock};
 
+use chronix_core::config::CompactionStrategy as ConfigCompactionStrategy;
 use chronix_core::{ChronixConfig, SchemaRegistry, SegmentState, ShardId, TombstoneSet};
 use chronix_engine::cache::SegmentCache;
 use chronix_engine::cache::lvc::LastValueCache;
@@ -46,7 +47,7 @@ use chronix_engine::memtable::{FlushConfig, ShardRouter, ShardRouterConfig};
 use chronix_engine::segment::SegmentWriterConfig;
 use chronix_engine::wal::WalWriter;
 
-use chronix_engine::compaction::CompactionPicker;
+use chronix_engine::compaction::{CompactionPicker, CompactionPolicy, CompactionStrategy};
 
 #[cfg(feature = "streaming")]
 use chronix_streaming::cdc::EventBus;
@@ -127,6 +128,49 @@ pub struct DatabaseStatistics {
     /// zero and briefly the size of one query's segment set; a number that
     /// only grows is a stream nobody dropped.
     pub leased_segments: usize,
+    /// Approximate heap held by the inverted tag index.
+    ///
+    /// Per-segment tag metadata survives for the process lifetime, so this is
+    /// a segment-derived term that used to be invisible in `statistics()`.
+    pub tag_index_bytes: usize,
+    /// Heap held by per-segment series bloom filters.
+    pub blooms_bytes: usize,
+    /// Approximate heap held by the exact known-series set.
+    pub known_series_bytes: usize,
+    /// Largest number of active segments in any `(shard, measurement)` group.
+    ///
+    /// This is the count write backpressure can reduce; the total segment
+    /// count also includes one segment per sealed shard and so is not a
+    /// useful health signal on its own.
+    pub max_segments_per_group: usize,
+    /// Estimated bytes held by frozen memtables waiting for flush.
+    pub frozen_memtable_bytes: usize,
+    /// Queries currently holding a materialised stream.
+    pub active_queries: usize,
+    /// Approximate bytes held by running query scans.
+    pub query_inflight_bytes: usize,
+    /// Input bytes claimed by running compaction tasks.
+    pub compaction_inflight_bytes: usize,
+    /// Estimated frozen-memtable bytes currently being flushed.
+    ///
+    /// **Overlaps `memtable_memory_bytes`**, which already counts frozen
+    /// memtables. Use it on its own to see whether a flush is in progress and
+    /// how much frozen data it holds; never add it to a resident or transient
+    /// total. See
+    /// [`transient_memory_bytes`](Self::transient_memory_bytes).
+    pub flush_inflight_bytes: usize,
+    /// Tasks selected by the latest compaction pass.
+    pub compaction_pending_tasks: usize,
+    /// Tasks the latest pass deferred because its budget or stop flag ended it.
+    pub compaction_deferred_tasks: usize,
+    /// Wall-clock duration of the latest completed compaction pass.
+    pub compaction_last_duration_ms: u64,
+    /// Compaction tasks successfully registered since process start.
+    pub compaction_tasks_completed_total: u64,
+    /// Compaction task failures since process start.
+    pub compaction_task_failures_total: u64,
+    /// Whether a compaction pass currently holds the single-pass guard.
+    pub compaction_running: bool,
 }
 
 impl DatabaseStatistics {
@@ -147,6 +191,25 @@ impl DatabaseStatistics {
             + self.interner_memory_bytes
             + self.wal_buffer_bytes
             + self.catalog_memory_bytes
+    }
+
+    /// Bytes currently held by query, compaction and flush working sets.
+    ///
+    /// Query and compaction working sets are not part of the engine's resident
+    /// heap, so this sums only those two.
+    ///
+    /// `flush_inflight_bytes` is deliberately **not** included: it counts
+    /// frozen-memtable bytes, and `memtable_memory_bytes` — which
+    /// [`resident_memory_bytes`](Self::resident_memory_bytes) does sum — is
+    /// already "active + frozen" (see `MemtableController::total_memory`).
+    /// Adding the flush handle here would count that memory twice, which is
+    /// what made a soak report `accounted > RssAnon`. `flush_inflight_bytes`
+    /// stays available as its own field, for asking "is a flush running, and
+    /// how much frozen data is in flight", and must not be added to a resident
+    /// total.
+    #[must_use]
+    pub const fn transient_memory_bytes(&self) -> usize {
+        self.query_inflight_bytes + self.compaction_inflight_bytes
     }
 }
 
@@ -359,6 +422,14 @@ pub struct DbInner {
     pub(super) detector_pass: parking_lot::Mutex<()>,
     /// Compaction picker for selecting segments to compact.
     pub(super) compaction_picker: CompactionPicker,
+    /// Queries currently holding a materialised stream.
+    pub(super) active_queries: AtomicUsize,
+    /// Approximate bytes held by running query scans.
+    pub(super) query_inflight_bytes: AtomicUsize,
+    /// Input bytes claimed by running compaction tasks.
+    pub(super) compaction_inflight_bytes: AtomicUsize,
+    /// Estimated frozen-memtable bytes currently being flushed.
+    pub(super) flush_inflight_bytes: AtomicUsize,
     /// CDC event bus for streaming change events.
     #[cfg(feature = "streaming")]
     pub(super) cdc_bus: EventBus,
@@ -435,6 +506,18 @@ pub struct DbInner {
     /// `compact()` call may execute at a time to cap total I/O threads
     /// at `compaction_concurrency`.
     pub(super) compaction_running: AtomicBool,
+    /// Tasks selected by the latest compaction pass.
+    pub(super) compaction_pending_tasks: AtomicUsize,
+    /// Tasks the latest pass deferred at its budget or stop boundary.
+    pub(super) compaction_deferred_tasks: AtomicUsize,
+    /// Wall-clock duration of the latest completed compaction pass.
+    pub(super) compaction_last_duration_ms: AtomicU64,
+    /// Compaction tasks successfully registered since process start.
+    pub(super) compaction_tasks_completed_total: AtomicU64,
+    /// Compaction task failures since process start.
+    pub(super) compaction_task_failures_total: AtomicU64,
+    /// Rotating cursor so a bounded pass does not starve later groups.
+    pub(super) compaction_task_cursor: AtomicUsize,
     /// Number of WAL records replayed by `open()`.
     pub(super) replayed_records: usize,
     /// Resolved per-column encryption, or `None` where nothing is declared.
@@ -451,6 +534,71 @@ pub struct DbInner {
     /// A private runtime for the blocking [`Chronix::sql`].
     #[cfg(feature = "sql")]
     pub(super) sql_runtime: std::sync::OnceLock<tokio::runtime::Runtime>,
+}
+
+/// Keeps a query-activity counter accurate for the life of a stream.
+pub(super) struct ActiveQueryGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ActiveQueryGuard<'a> {
+    pub(super) fn acquire(
+        counter: &'a AtomicUsize,
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        if limit == 0 {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(Self { counter });
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let current = counter.load(Ordering::Relaxed);
+            if current < limit {
+                if counter
+                    .compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return Ok(Self { counter });
+                }
+                continue;
+            }
+            if timeout.is_zero() || std::time::Instant::now() >= deadline {
+                return Err(DbError::QueryTimeout(timeout));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for ActiveQueryGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Adds bytes to a transient counter on construction and removes them on drop.
+pub(super) struct InflightBytesGuard<'a> {
+    counter: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl<'a> InflightBytesGuard<'a> {
+    pub(super) fn new(counter: &'a AtomicUsize, bytes: usize) -> Self {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        Self { counter, bytes }
+    }
+}
+
+impl Drop for InflightBytesGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for Chronix {
@@ -849,6 +997,19 @@ impl Chronix {
         };
 
         let segment_cache_size = config.segment_cache_size;
+        let compaction_max_input_bytes = config.compaction_max_input_bytes as u64;
+        let compaction_count_trigger = config.compaction_count_trigger;
+        let compaction_strategy = match config.compaction_strategy {
+            ConfigCompactionStrategy::Twcs => CompactionStrategy::Twcs,
+            ConfigCompactionStrategy::SizeTiered => CompactionStrategy::SizeTiered,
+            ConfigCompactionStrategy::Hybrid => CompactionStrategy::Hybrid,
+        };
+        let compaction_policy = CompactionPolicy {
+            strategy: compaction_strategy,
+            count_trigger_threshold: compaction_count_trigger,
+            size_tier_threshold: config.compaction_size_tier_threshold,
+            ..CompactionPolicy::default()
+        };
         #[cfg(feature = "streaming")]
         let cdc_capacity = config.cdc_capacity;
 
@@ -886,7 +1047,12 @@ impl Chronix {
                 detector_marks: DashMap::new(),
                 detector_late: DashMap::new(),
                 detector_pass: parking_lot::Mutex::new(()),
-                compaction_picker: CompactionPicker::default(),
+                compaction_picker: CompactionPicker::with_policy(compaction_policy)
+                    .with_max_input_bytes(compaction_max_input_bytes),
+                active_queries: AtomicUsize::new(0),
+                query_inflight_bytes: AtomicUsize::new(0),
+                compaction_inflight_bytes: AtomicUsize::new(0),
+                flush_inflight_bytes: AtomicUsize::new(0),
                 #[cfg(feature = "streaming")]
                 cdc_bus: EventBus::new(cdc_capacity),
                 maintenance_wake: Arc::new((
@@ -912,6 +1078,12 @@ impl Chronix {
                 #[cfg(feature = "sql")]
                 custom_udafs: Arc::new(parking_lot::RwLock::new(Vec::new())),
                 compaction_running: AtomicBool::new(false),
+                compaction_pending_tasks: AtomicUsize::new(0),
+                compaction_deferred_tasks: AtomicUsize::new(0),
+                compaction_last_duration_ms: AtomicU64::new(0),
+                compaction_tasks_completed_total: AtomicU64::new(0),
+                compaction_task_failures_total: AtomicU64::new(0),
+                compaction_task_cursor: AtomicUsize::new(0),
                 replayed_records: replayed_count,
                 #[cfg(feature = "field-encryption")]
                 field_encryption,
@@ -995,12 +1167,13 @@ impl Chronix {
                 let is_sidecar = path
                     .extension()
                     .is_some_and(|ext| ext == chronix_engine::index::series_index::EXTENSION);
+                let is_tmp = path.extension().is_some_and(|ext| ext == "tmp");
                 let owner = if is_sidecar {
                     path.with_extension("csx")
                 } else {
                     path.clone()
                 };
-                if (is_segment || is_sidecar) && !known_paths.contains(&owner) {
+                if (is_segment || is_sidecar || is_tmp) && !known_paths.contains(&owner) {
                     warn!(path = %path.display(), "Removing orphaned segment file not registered in catalog");
                     if let Err(e) = std::fs::remove_file(&path) {
                         warn!(path = %path.display(), error = %e, "Failed to remove orphaned segment");
@@ -1224,6 +1397,48 @@ mod tests {
         Point::new(key, fields, ts).unwrap()
     }
 
+    /// `flush_inflight_bytes` counts frozen memtable bytes, and
+    /// `memtable_memory_bytes` is already "active + frozen", so the flush
+    /// handle must not appear in `transient_memory_bytes()`: summing resident
+    /// plus transient would count that memory twice and let a soak report
+    /// `accounted > RssAnon`.
+    #[test]
+    fn transient_memory_excludes_the_flush_handle_that_resident_already_counts() {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(test_config(tmp.path())).unwrap();
+        for i in 0..64 {
+            db.insert(&test_point("cpu", "h1", i64::from(i) * 1_000_000_000, 1.0))
+                .unwrap();
+        }
+
+        let mut stats = db.statistics();
+        assert!(
+            stats.memtable_memory_bytes > 0,
+            "rows must be attributed to the memtable, which resident sums"
+        );
+        stats.query_inflight_bytes = 1_000;
+        stats.compaction_inflight_bytes = 2_000;
+        // A flush of the very memtable `resident` already counts, simulated at
+        // the size the real handle would carry.
+        stats.flush_inflight_bytes = stats.memtable_memory_bytes.max(4_000);
+
+        assert_eq!(
+            stats.transient_memory_bytes(),
+            3_000,
+            "transient is query + compaction only; the flush handle overlaps \
+             resident's memtable term and must not be added"
+        );
+        // The two totals must stay disjoint: the same bytes cannot appear in
+        // both, or a memory budget checked against their sum is wrong.
+        assert_eq!(
+            stats.resident_memory_bytes(),
+            stats.memtable_memory_bytes
+                + stats.interner_memory_bytes
+                + stats.wal_buffer_bytes
+                + stats.catalog_memory_bytes,
+        );
+    }
+
     /// A record that is durable but not yet in a memtable must stay above
     /// the WAL floor. The writer holds the write epoch across that gap;
     /// here the gap is held open by hand while another writer's record is
@@ -1271,6 +1486,153 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let db = Chronix::open(test_config(tmp.path())).unwrap();
         assert_eq!(db.wal_sequence(), 0);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn statistics_expose_runtime_and_segment_accounting() {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(test_config(tmp.path())).unwrap();
+        db.insert(&test_point("cpu", "srv-1", 1_000_000_000, 1.0))
+            .unwrap();
+        db.flush().unwrap();
+        db.insert(&test_point("cpu", "srv-1", 2_000_000_000, 2.0))
+            .unwrap();
+
+        let stats = db.statistics();
+        assert!(stats.tag_index_bytes > 0, "tag index must be accounted");
+        assert!(stats.blooms_bytes > 0, "bloom filters must be accounted");
+        assert!(
+            stats.known_series_bytes > 0,
+            "known series must be accounted"
+        );
+        assert_eq!(stats.max_segments_per_group, 1);
+        assert_eq!(stats.active_queries, 0);
+        assert_eq!(stats.query_inflight_bytes, 0);
+        assert_eq!(stats.compaction_inflight_bytes, 0);
+        assert_eq!(stats.flush_inflight_bytes, 0);
+
+        let plan = db
+            .query()
+            .measurement("cpu")
+            .range(0, i64::MAX)
+            .build()
+            .unwrap();
+        let stream = db.execute_iter(&plan).unwrap();
+        assert_eq!(db.statistics().active_queries, 1);
+        assert!(
+            db.statistics().query_inflight_bytes > 0,
+            "the stream's memtable batch must be visible while it is held"
+        );
+        drop(stream);
+        assert_eq!(db.statistics().active_queries, 0);
+        assert_eq!(db.statistics().query_inflight_bytes, 0);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn complete_series_key_requires_every_schema_tag() {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(test_config(tmp.path())).unwrap();
+        let tags = BTreeMap::from([
+            ("host".to_string(), "srv-1".to_string()),
+            ("region".to_string(), "us-east".to_string()),
+        ]);
+        let key = SeriesKey::new("cpu", tags).unwrap();
+        db.insert(
+            &Point::new(
+                key,
+                BTreeMap::from([("value".to_string(), FieldValue::F64(1.0))]),
+                1_000_000_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let complete = [
+            chronix_query::plan::TagFilter {
+                key: "host".to_string(),
+                value: "srv-1".to_string(),
+            },
+            chronix_query::plan::TagFilter {
+                key: "region".to_string(),
+                value: "us-east".to_string(),
+            },
+        ];
+        assert!(db.complete_series_key("cpu", &complete).is_some());
+        assert!(
+            db.complete_series_key("cpu", &complete[..1]).is_none(),
+            "a partial tag filter must keep the measurement scan"
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn max_active_queries_bounds_scans_and_releases_slots() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .max_active_queries(1)
+            .query_timeout(std::time::Duration::from_millis(20))
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        db.insert(&test_point("cpu", "srv-1", 1_000_000_000, 1.0))
+            .unwrap();
+        let plan = db
+            .query()
+            .measurement("cpu")
+            .range(0, i64::MAX)
+            .build()
+            .unwrap();
+
+        let first = db.execute_iter(&plan).unwrap();
+        let second = db.execute_iter(&plan);
+        assert!(
+            matches!(second, Err(DbError::QueryTimeout(_))),
+            "a second scan must wait only until query_timeout"
+        );
+        drop(first);
+        let admitted = db.execute_iter(&plan);
+        assert!(
+            admitted.is_ok(),
+            "dropping the first scan must release its slot"
+        );
+        drop(admitted);
+
+        let limited = chronix_query::plan::QueryPlan::Limit {
+            source: Box::new(plan),
+            limit: 1,
+            offset: 0,
+        };
+        let limited_stream = db.execute_iter(&limited);
+        assert!(
+            limited_stream.is_ok(),
+            "Limit(Scan) recursion must not consume two admission slots"
+        );
+        drop(limited_stream);
+        db.close().unwrap();
+    }
+
+    #[cfg(feature = "sql")]
+    #[test]
+    fn sql_result_cap_is_enforced() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .max_query_result_bytes(1)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        db.insert(&test_point("cpu", "srv-1", 1_000_000_000, 1.0))
+            .unwrap();
+        db.insert(&test_point("cpu", "srv-1", 2_000_000_000, 2.0))
+            .unwrap();
+        let result = db.sql("SELECT * FROM cpu");
+        assert!(
+            result.is_err(),
+            "SQL result cap must reject an oversized result"
+        );
         db.close().unwrap();
     }
 
@@ -2086,6 +2448,15 @@ mod tests {
 
         // Run compaction
         let compacted = db.compact().unwrap();
+        let stats = db.statistics();
+        assert!(
+            stats.compaction_tasks_completed_total > 0,
+            "a compaction pass that registered output must be visible in statistics"
+        );
+        assert!(
+            !stats.compaction_running,
+            "the pass must have released its guard"
+        );
 
         // Query should still return all data
         let plan = db
@@ -2100,6 +2471,122 @@ mod tests {
         db.close().unwrap();
         // At least one compaction should have run if we had enough segments
         let _ = compacted; // May be 0 if threshold wasn't met
+    }
+
+    #[test]
+    fn a_bounded_compaction_pass_rotates_to_the_next_group() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(128)
+            .compaction_count_trigger(2)
+            .compaction_concurrency(1)
+            .compaction_max_tasks_per_pass(1)
+            .maintenance_interval(std::time::Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+
+        for measurement in ["m0", "m1", "m2"] {
+            for batch in 0..3 {
+                for i in 0..5 {
+                    db.insert(&test_point(measurement, "srv-1", batch * 100 + i, 1.0))
+                        .unwrap();
+                }
+                db.flush().unwrap();
+            }
+        }
+
+        assert_eq!(db.compact().unwrap(), 1, "one bounded task");
+        let first = db.statistics();
+        assert_eq!(first.compaction_tasks_completed_total, 1);
+        assert_eq!(first.compaction_deferred_tasks, 2);
+
+        assert_eq!(db.compact().unwrap(), 1, "the cursor rotates");
+        let second = db.statistics();
+        assert_eq!(second.compaction_tasks_completed_total, 2);
+        assert_eq!(second.compaction_deferred_tasks, 1);
+
+        assert_eq!(db.compact().unwrap(), 1, "the last group is reached");
+        let third = db.statistics();
+        assert_eq!(third.compaction_tasks_completed_total, 3);
+        assert_eq!(third.compaction_deferred_tasks, 0);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_compaction_pass_prefers_the_largest_group() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(128)
+            .compaction_count_trigger(2)
+            .compaction_concurrency(1)
+            .compaction_max_tasks_per_pass(1)
+            .maintenance_interval(std::time::Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+
+        for (measurement, batches) in [("m0", 3), ("m1", 4), ("m2", 5)] {
+            for batch in 0..batches {
+                for i in 0..5 {
+                    db.insert(&test_point(measurement, "srv-1", batch * 100 + i, 1.0))
+                        .unwrap();
+                }
+                db.flush().unwrap();
+            }
+        }
+
+        let active_segments = |measurement: &str| {
+            db.catalog
+                .read()
+                .all_segments()
+                .into_iter()
+                .filter(|entry| {
+                    entry.measurement == measurement
+                        && entry.state == chronix_core::SegmentState::Active
+                })
+                .count()
+        };
+        let before = [
+            active_segments("m0"),
+            active_segments("m1"),
+            active_segments("m2"),
+        ];
+        assert!(before[2] > before[1] && before[1] > before[0]);
+        assert_eq!(db.compact().unwrap(), 1, "one bounded task");
+        assert_eq!(active_segments("m2"), 1, "the largest group is compacted");
+        assert_eq!(
+            active_segments("m1"),
+            before[1],
+            "the middle group is deferred"
+        );
+        assert_eq!(
+            active_segments("m0"),
+            before[0],
+            "the smallest group is deferred"
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn size_tiered_strategy_is_wired_from_config() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .compaction_strategy(ConfigCompactionStrategy::SizeTiered)
+            .compaction_size_tier_threshold(2)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+
+        assert_eq!(
+            db.compaction_picker.policy().strategy,
+            CompactionStrategy::SizeTiered
+        );
+        assert_eq!(db.compaction_picker.policy().size_tier_threshold, 2);
+        db.close().unwrap();
     }
 
     #[test]

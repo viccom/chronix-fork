@@ -77,6 +77,29 @@ pub(crate) struct SegmentLease<'a> {
     ids: Vec<SegmentId>,
 }
 
+impl SegmentLease<'_> {
+    /// Release a subset of this lease.
+    ///
+    /// A background pass can hand back inputs as each compaction task
+    /// completes, rather than waiting for the slowest task in the pass. The
+    /// remaining ids stay leased (and `Drop` still releases them).
+    pub(crate) fn release(&mut self, ids: &[SegmentId]) {
+        if ids.is_empty() || self.ids.is_empty() {
+            return;
+        }
+        let mut held = self.leases.held.lock();
+        for id in ids {
+            if let Some(n) = held.get_mut(id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    held.remove(id);
+                }
+            }
+        }
+        self.ids.retain(|id| !ids.contains(id));
+    }
+}
+
 impl Drop for SegmentLease<'_> {
     fn drop(&mut self) {
         if self.ids.is_empty() {
@@ -129,5 +152,18 @@ mod tests {
         let leases = SegmentLeases::default();
         let _l = leases.acquire([]);
         assert_eq!(leases.len(), 0);
+    }
+
+    #[test]
+    fn a_lease_can_release_selected_segments_early() {
+        let leases = SegmentLeases::default();
+        let mut lease = leases.acquire([SegmentId(1), SegmentId(2)]);
+
+        lease.release(&[SegmentId(1)]);
+
+        assert!(!leases.is_leased(SegmentId(1)));
+        assert!(leases.is_leased(SegmentId(2)));
+        drop(lease);
+        assert!(!leases.is_leased(SegmentId(2)));
     }
 }

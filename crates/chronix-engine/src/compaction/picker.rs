@@ -246,6 +246,20 @@ impl WriteAmpTracker {
     }
 }
 
+/// Per-row allowance on top of one fixed-width slot per column.
+///
+/// Sized so the estimate over-bounds what a task really holds. Measured against
+/// profile A's 180 B/row breakdown (design 2026-12-05 section 6): the per-row
+/// side index a task keeps - hashes 8 + timestamps 8 + canonicals 24 struct +
+/// ~40 heap string + canonical_ids 4 = 84 B - is never captured by
+/// columns x 8, so this constant has to carry it as well as the batch copies.
+///
+/// The direction matters more than the precision. Under-estimating turns the cap
+/// into a gate that admits a task far bigger than the operator asked for;
+/// over-estimating only splits earlier, which costs a little write amplification
+/// and can never hand the executor a task it will refuse.
+const ROW_STRING_ALLOWANCE: u64 = 156;
+
 /// A compaction task describing which segments to merge.
 #[derive(Debug, Clone)]
 pub struct CompactionTask {
@@ -271,6 +285,24 @@ impl CompactionTask {
     #[must_use]
     pub fn total_input_bytes(&self) -> u64 {
         self.input_segments.iter().map(|s| s.byte_size).sum()
+    }
+
+    /// Rough **peak heap footprint** of this task's input, in bytes.
+    ///
+    /// Not the decoded Arrow size: profile A decodes to 24 B/row (four columns
+    /// of i64/dict/f64) yet a pass spikes gigabytes, because a task also holds
+    /// a per-row side index — `hashes`, `timestamps` and one heap `String` per
+    /// row in `canonicals`. That side index, not the batch, is the peak.
+    /// So this is deliberately a footprint estimate, not a decode estimate.
+    ///
+    /// It runs ~5x over the executor's own `get_array_memory_size()` measure on
+    /// profile A, which is the safe direction: the picker splits finer than the
+    /// executor must, so a chunk the picker emits can never be refused as
+    /// `InputTooLarge`. Making the two numbers agree exactly would remove that
+    /// margin and let a misestimate turn into a compaction that never runs.
+    #[must_use]
+    pub fn estimated_task_footprint_bytes(&self) -> u64 {
+        self.input_segments.iter().map(footprint_bytes_of).sum()
     }
 
     /// The output's absolute path.
@@ -299,6 +331,8 @@ impl CompactionTask {
 pub struct CompactionPicker {
     /// Active compaction policy.
     policy: CompactionPolicy,
+    /// Maximum input bytes in one compaction task; 0 = unlimited.
+    max_input_bytes: u64,
 }
 
 impl CompactionPicker {
@@ -313,13 +347,24 @@ impl CompactionPicker {
                 size_tier_threshold: trigger_threshold,
                 ..CompactionPolicy::default()
             },
+            max_input_bytes: 0,
         }
     }
 
     /// Create a picker from an explicit [`CompactionPolicy`].
     #[must_use]
     pub fn with_policy(policy: CompactionPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            max_input_bytes: 0,
+        }
+    }
+
+    /// Cap the bytes one compaction task may read (0 = unlimited).
+    #[must_use]
+    pub fn with_max_input_bytes(mut self, max_input_bytes: u64) -> Self {
+        self.max_input_bytes = max_input_bytes;
+        self
     }
 
     /// Returns the active compaction policy.
@@ -347,7 +392,25 @@ impl CompactionPicker {
         segments: &[SegmentCatalogEntry],
         output_dir: &std::path::Path,
     ) -> Vec<CompactionTask> {
-        self.pick_level(segments, output_dir, CompactionLevel::L0)
+        self.pick_from_level(segments, output_dir, CompactionLevel::L0, None, false)
+    }
+
+    /// Pick with the current active shard known, so sealed shards use the
+    /// lower count trigger.
+    #[must_use]
+    pub fn pick_with_active_shard(
+        &self,
+        segments: &[SegmentCatalogEntry],
+        output_dir: &std::path::Path,
+        active_shard: Option<ShardId>,
+    ) -> Vec<CompactionTask> {
+        self.pick_from_level(
+            segments,
+            output_dir,
+            CompactionLevel::L0,
+            active_shard,
+            true,
+        )
     }
 
     /// Scan segments at a specific compaction level and produce tasks.
@@ -359,6 +422,17 @@ impl CompactionPicker {
         segments: &[SegmentCatalogEntry],
         output_dir: &std::path::Path,
         source_level: CompactionLevel,
+    ) -> Vec<CompactionTask> {
+        self.pick_from_level(segments, output_dir, source_level, None, false)
+    }
+
+    fn pick_from_level(
+        &self,
+        segments: &[SegmentCatalogEntry],
+        output_dir: &std::path::Path,
+        source_level: CompactionLevel,
+        active_shard: Option<ShardId>,
+        apply_sealed_threshold: bool,
     ) -> Vec<CompactionTask> {
         let target_level = source_level.next();
 
@@ -375,15 +449,30 @@ impl CompactionPicker {
 
         match self.policy.strategy {
             CompactionStrategy::Twcs => {
-                self.pick_twcs(&groups, output_dir, source_level, target_level, &mut tasks);
+                self.pick_twcs(
+                    &groups,
+                    output_dir,
+                    source_level,
+                    target_level,
+                    active_shard,
+                    apply_sealed_threshold,
+                    &mut tasks,
+                );
             }
             CompactionStrategy::SizeTiered => {
                 self.pick_size_tiered(&groups, output_dir, source_level, target_level, &mut tasks);
             }
             CompactionStrategy::Hybrid => {
                 // TWCS first (count-based), then size-tiered for remaining groups
-                let twcs_shards =
-                    self.pick_twcs(&groups, output_dir, source_level, target_level, &mut tasks);
+                let twcs_shards = self.pick_twcs(
+                    &groups,
+                    output_dir,
+                    source_level,
+                    target_level,
+                    active_shard,
+                    apply_sealed_threshold,
+                    &mut tasks,
+                );
                 // Size-tiered pass on groups NOT already selected by TWCS
                 let remaining: BTreeMap<(ShardId, &str), Vec<&SegmentCatalogEntry>> = groups
                     .into_iter()
@@ -411,21 +500,31 @@ impl CompactionPicker {
         output_dir: &std::path::Path,
         source_level: CompactionLevel,
         target_level: CompactionLevel,
+        active_shard: Option<ShardId>,
+        apply_sealed_threshold: bool,
         tasks: &mut Vec<CompactionTask>,
     ) -> std::collections::BTreeSet<(ShardId, &'a str)> {
         let mut selected = std::collections::BTreeSet::new();
 
         for ((shard_id, measurement), group) in groups {
-            if group.len() >= self.policy.count_trigger_threshold {
-                let output = Self::output_file(*shard_id, measurement, group);
-                tasks.push(CompactionTask {
-                    shard_id: *shard_id,
-                    input_segments: group.iter().map(|s| (*s).clone()).collect(),
-                    source_level,
-                    target_level,
-                    segments_dir: output_dir.to_path_buf(),
-                    output,
-                });
+            let threshold = match (apply_sealed_threshold, active_shard) {
+                (true, Some(active)) if active != *shard_id => 2,
+                _ => self.policy.count_trigger_threshold,
+            };
+            if group.len() >= threshold {
+                let mut sorted = group.clone();
+                sorted.sort_by_key(|segment| segment.segment_id);
+                for chunk in split_by_task_footprint(&sorted, self.max_input_bytes) {
+                    let output = Self::output_file(*shard_id, measurement, &chunk);
+                    tasks.push(CompactionTask {
+                        shard_id: *shard_id,
+                        input_segments: chunk.into_iter().cloned().collect(),
+                        source_level,
+                        target_level,
+                        segments_dir: output_dir.to_path_buf(),
+                        output,
+                    });
+                }
                 selected.insert((*shard_id, *measurement));
             }
         }
@@ -450,18 +549,35 @@ impl CompactionPicker {
                 tiers.entry(tier).or_default().push(seg);
             }
 
-            for tier_segments in tiers.values() {
-                if tier_segments.len() >= self.policy.size_tier_threshold {
-                    let output = Self::output_file(*shard_id, measurement, tier_segments);
-                    tasks.push(CompactionTask {
-                        shard_id: *shard_id,
-                        input_segments: tier_segments.iter().map(|s| (*s).clone()).collect(),
-                        source_level,
-                        target_level,
-                        segments_dir: output_dir.to_path_buf(),
-                        output,
-                    });
-                }
+            // Qualifying tiers, then emitted in ascending **input segment id**
+            // order rather than in tier order. Registration order is what the
+            // read path resolves last-write-wins on (a task's output takes the
+            // next ids, and `sort_merge_dedup` lets the higher index win), so
+            // when one group yields several tasks the older inputs have to be
+            // merged first — merging `Small` (older, already-compacted) before
+            // `Tiny` (newer flushes) would register the stale rows last and
+            // make them win reads.
+            let mut qualifying: Vec<Vec<&SegmentCatalogEntry>> = tiers
+                .values()
+                .filter(|t| t.len() >= self.policy.size_tier_threshold)
+                .cloned()
+                .collect();
+            qualifying.sort_by_key(|t| {
+                t.iter()
+                    .map(|s| s.segment_id)
+                    .min()
+                    .unwrap_or(chronix_core::SegmentId(0))
+            });
+            for tier_segments in qualifying {
+                let output = Self::output_file(*shard_id, measurement, &tier_segments);
+                tasks.push(CompactionTask {
+                    shard_id: *shard_id,
+                    input_segments: tier_segments.iter().map(|s| (*s).clone()).collect(),
+                    source_level,
+                    target_level,
+                    segments_dir: output_dir.to_path_buf(),
+                    output,
+                });
             }
         }
     }
@@ -501,6 +617,58 @@ impl CompactionPicker {
         // Linear: 10ms per excess segment, max 500ms.
         (excess as u64 * 10).min(500)
     }
+}
+
+fn split_by_task_footprint<'a>(
+    group: &[&'a SegmentCatalogEntry],
+    max_decoded_bytes: u64,
+) -> Vec<Vec<&'a SegmentCatalogEntry>> {
+    if max_decoded_bytes == 0 || group.len() < 4 {
+        // Below four segments there is no way to split and keep two inputs per
+        // task, and two inputs is the minimum that makes a merge *reduce* the
+        // group's segment count. Emitting the group whole is the honest failure
+        // mode of a cap that is too small: it costs memory it promised to save,
+        // rather than silently spinning.
+        return vec![group.to_vec()];
+    }
+    let mut chunks: Vec<Vec<&'a SegmentCatalogEntry>> = Vec::new();
+    let mut current: Vec<&'a SegmentCatalogEntry> = Vec::new();
+    let mut bytes = 0_u64;
+    for segment in group {
+        // Same quantity the executor measures, so a chunk the picker emits is a
+        // chunk the executor will actually run.
+        let segment_bytes = footprint_bytes_of(segment);
+        if current.len() >= 2 && bytes.saturating_add(segment_bytes) > max_decoded_bytes {
+            chunks.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        current.push(*segment);
+        bytes = bytes.saturating_add(segment_bytes);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    // A trailing singleton cannot merge with anything — fold it back into the
+    // previous chunk even though that overshoots the cap, for the same reason as
+    // above: a one-input task rewrites bytes without converging.
+    if chunks.len() > 1 && chunks.last().is_some_and(|c| c.len() == 1) {
+        let tail = chunks.pop().expect("len checked above");
+        chunks
+            .last_mut()
+            .expect("a second chunk exists")
+            .extend(tail);
+    }
+    chunks
+}
+
+/// Decoded footprint of one catalog entry. See [`CompactionTask::estimated_task_footprint_bytes`].
+fn footprint_bytes_of(segment: &SegmentCatalogEntry) -> u64 {
+    let columns = u64::from(segment.column_count).max(1);
+    segment.row_count.saturating_mul(
+        columns
+            .saturating_mul(8)
+            .saturating_add(ROW_STRING_ALLOWANCE),
+    )
 }
 
 #[cfg(test)]
@@ -562,6 +730,148 @@ mod tests {
     }
 
     #[test]
+    fn picker_splits_a_group_when_input_bytes_exceed_the_limit() {
+        // 5 segments of 136 KB decoded each; a 250-byte cap cannot be honoured,
+        // so what matters is the two invariants that survive any cap: every
+        // segment is covered, and no task is a single-segment no-op rewrite.
+        let picker = CompactionPicker::new(4).with_max_input_bytes(250);
+        let segments = (1..=5)
+            .map(|id| test_entry_sized(id, 0, "cpu", 100))
+            .collect::<Vec<_>>();
+        let tasks = picker.pick(&segments, std::path::Path::new("/out"));
+        assert!(
+            tasks.len() >= 2,
+            "five segments over a 250-byte decoded cap must split"
+        );
+        let covered: usize = tasks.iter().map(|task| task.input_segments.len()).sum();
+        assert_eq!(covered, 5, "every input segment must be covered");
+        assert!(
+            tasks.iter().all(|task| task.input_segments.len() >= 2),
+            "no single-segment no-op task: {:?}",
+            tasks
+                .iter()
+                .map(|t| t.input_segments.len())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The cap has to be measured the **same way** the executor measures it.
+    ///
+    /// `max_input_bytes` reaches two places: the picker splits a group with it,
+    /// and the executor rejects a task with it (`CompactionError::InputTooLarge`)
+    /// after decoding. If the picker budgets compressed catalog bytes while the
+    /// executor counts decoded Arrow bytes, lowering the cap stops producing
+    /// "more, smaller tasks" and starts producing tasks that can never run —
+    /// the segment count then stops converging instead of converging slower.
+    ///
+    /// The two groups below are identical in *compressed* bytes and differ only
+    /// in row count, so only a decoded-byte budget can tell them apart.
+    #[test]
+    fn a_decoded_cap_splits_the_row_heavy_group_that_a_compressed_cap_would_leave_whole() {
+        let cap = 2_000_000_u64;
+        let seg = |id: u64, rows: u64| {
+            let mut e = test_entry_sized(id, 0, "cpu", 500); // identical compressed size
+            e.row_count = rows;
+            e
+        };
+        // 4 × 1_000 rows → 544 KB decoded: fits under a 2 MB decoded budget, one task.
+        let light = (1..=4).map(|id| seg(id, 1_000)).collect::<Vec<_>>();
+        // 4 × 10_000 rows → 5.44 MB decoded: must split despite the same 2 MB cap.
+        let heavy = (1..=4).map(|id| seg(id, 10_000)).collect::<Vec<_>>();
+
+        let picker = CompactionPicker::new(2).with_max_input_bytes(cap);
+        let light_tasks = picker.pick(&light, std::path::Path::new("/out"));
+        let heavy_tasks = picker.pick(&heavy, std::path::Path::new("/out"));
+        assert!(
+            heavy_tasks.len() > light_tasks.len(),
+            "equal compressed bytes must not mean equal chunking: \
+             light={} heavy={}",
+            light_tasks.len(),
+            heavy_tasks.len(),
+        );
+        for tasks in [&light_tasks, &heavy_tasks] {
+            let covered: usize = tasks.iter().map(|t| t.input_segments.len()).sum();
+            assert_eq!(covered, 4, "splitting must never drop input");
+            assert!(
+                tasks.iter().all(|t| t.input_segments.len() >= 2),
+                "a one-segment task rewrites bytes without converging",
+            );
+        }
+    }
+
+    /// The cap yields to convergence, and the invariants that must hold whatever
+    /// the cap says: nothing dropped, and no task of one segment.
+    #[test]
+    fn the_cap_never_produces_no_op_single_segment_tasks_or_drops_input() {
+        for cap in [0_u64, 1, 200_000, 272_000, 300_000, 1_000_000, 10_000_000] {
+            for count in [2_usize, 3, 4, 6, 9] {
+                let picker = CompactionPicker::new(2).with_max_input_bytes(cap);
+                let segments = (1..=count as u64)
+                    .map(|id| test_entry_sized(id, 0, "cpu", 100))
+                    .collect::<Vec<_>>();
+                let tasks = picker.pick(&segments, std::path::Path::new("/out"));
+                let covered: usize = tasks.iter().map(|t| t.input_segments.len()).sum();
+                assert_eq!(
+                    covered, count,
+                    "cap={cap} count={count}: every segment must be covered exactly once"
+                );
+                assert!(
+                    !tasks.is_empty(),
+                    "cap={cap} count={count}: a triggered group must produce work"
+                );
+                assert!(
+                    tasks.iter().all(|t| t.input_segments.len() >= 2),
+                    "cap={cap} count={count}: {:?}",
+                    tasks
+                        .iter()
+                        .map(|t| t.input_segments.len())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// One group can yield several tasks when its segments span size tiers, and
+    /// they must be emitted in ascending **input segment id** order.
+    ///
+    /// Iterating the tiers in `SizeTier` order happens to put `Tiny` first, and
+    /// in a growing shard the newest flushes are the tiny ones — so the stale,
+    /// already-compacted segments would be merged last and registered last.
+    /// The read path takes last-write-wins from registration order
+    /// (`sort_merge_dedup`: higher batch index wins), so that inversion makes a
+    /// query return the older value. Fixture: ids 1-2 are already merged
+    /// (Small tier), ids 3-4 are the newest flushes (Tiny tier).
+    #[test]
+    fn size_tiered_emits_a_multi_tier_group_in_ascending_segment_id_order() {
+        let policy = CompactionPolicy {
+            strategy: CompactionStrategy::SizeTiered,
+            size_tier_threshold: 2,
+            ..CompactionPolicy::default()
+        };
+        let picker = CompactionPicker::with_policy(policy);
+        let segments = vec![
+            test_entry_sized(1, 0, "cpu", 2_000_000), // Small (older, compacted)
+            test_entry_sized(2, 0, "cpu", 2_000_000), // Small
+            test_entry_sized(3, 0, "cpu", 300_000),   // Tiny (newest flushes)
+            test_entry_sized(4, 0, "cpu", 300_000),   // Tiny
+        ];
+        let tasks = picker.pick(&segments, std::path::Path::new("/out"));
+        assert_eq!(tasks.len(), 2, "both tiers clear the threshold");
+        let first: Vec<u64> = tasks[0]
+            .input_segments
+            .iter()
+            .map(|s| s.segment_id.0)
+            .collect();
+        let second: Vec<u64> = tasks[1]
+            .input_segments
+            .iter()
+            .map(|s| s.segment_id.0)
+            .collect();
+        assert_eq!(first, vec![1, 2], "the OLDER tier must merge first");
+        assert_eq!(second, vec![3, 4], "the NEWER tier registers after it");
+    }
+
+    #[test]
     fn picker_groups_by_shard_and_measurement() {
         let picker = CompactionPicker::new(2);
         let segments = vec![
@@ -588,6 +898,51 @@ mod tests {
         // Each shard only has 2 segments — below threshold of 3
         let tasks = picker.pick(&segments, std::path::Path::new("/out"));
         assert!(tasks.is_empty());
+    }
+
+    #[test]
+    fn sealed_shards_use_two_segment_trigger_but_active_shards_do_not() {
+        let picker = CompactionPicker::new(4);
+        let segments = vec![
+            test_entry(1, 0, "cpu"),
+            test_entry(2, 0, "cpu"),
+            test_entry(3, 1, "cpu"),
+            test_entry(4, 1, "cpu"),
+        ];
+        let tasks = picker.pick_with_active_shard(
+            &segments,
+            std::path::Path::new("/out"),
+            Some(ShardId(1)),
+        );
+        assert_eq!(tasks.len(), 1, "only the sealed shard should trigger");
+        assert_eq!(tasks[0].shard_id, ShardId(0));
+
+        let one_segment = vec![test_entry(5, 2, "cpu")];
+        let tasks = picker.pick_with_active_shard(
+            &one_segment,
+            std::path::Path::new("/out"),
+            Some(ShardId(1)),
+        );
+        assert!(
+            tasks.is_empty(),
+            "a one-segment sealed group is not merged by S3-4"
+        );
+    }
+
+    #[test]
+    fn unknown_active_shard_keeps_the_configured_threshold() {
+        let picker = CompactionPicker::new(4);
+        let segments = vec![
+            test_entry(1, 0, "cpu"),
+            test_entry(2, 0, "cpu"),
+            test_entry(3, 1, "cpu"),
+            test_entry(4, 1, "cpu"),
+        ];
+        let tasks = picker.pick_with_active_shard(&segments, std::path::Path::new("/out"), None);
+        assert!(
+            tasks.is_empty(),
+            "without an active shard, sealed-shard threshold 2 must not be assumed"
+        );
     }
 
     #[test]

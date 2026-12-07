@@ -251,6 +251,35 @@ impl TagInvertedIndex {
         self.state.read().index.len()
     }
 
+    /// Approximate heap bytes held by the three maps.
+    ///
+    /// The estimate counts the strings and container capacities that dominate
+    /// this index; it deliberately omits allocator bucket overhead, so it is a
+    /// lower bound useful for observing growth rather than exact accounting.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let s = self.state.read();
+        let string_bytes = |value: &String| value.capacity();
+        let set_string_bytes = |set: &HashSet<String>| {
+            set.capacity() * std::mem::size_of::<String>()
+                + set.iter().map(string_bytes).sum::<usize>()
+        };
+        let index_bytes = s
+            .index
+            .iter()
+            .map(|(key, segments)| {
+                key.capacity() + segments.capacity() * std::mem::size_of::<SegmentId>()
+            })
+            .sum::<usize>();
+        let reverse_bytes = s.reverse.values().map(set_string_bytes).sum::<usize>();
+        let key_values_bytes = s
+            .key_values
+            .iter()
+            .map(|(key, values)| key.capacity() + set_string_bytes(values))
+            .sum::<usize>();
+        index_bytes + reverse_bytes + key_values_bytes
+    }
+
     /// Returns all distinct values for a given tag key.
     ///
     /// O(1) lookup via the secondary `key_values` index
@@ -407,6 +436,18 @@ mod tests {
         idx.add_segment(SegmentId(1), &[("host", "srv1")]);
         idx.clear();
         assert_eq!(idx.entry_count(), 0);
+    }
+
+    #[test]
+    fn memory_bytes_tracks_index_contents() {
+        let idx = TagInvertedIndex::new();
+        assert_eq!(idx.memory_bytes(), 0);
+        idx.add_segment(SegmentId(1), &[("host", "srv1"), ("region", "us-east")]);
+        idx.add_segment(SegmentId(2), &[("host", "srv2"), ("region", "us-east")]);
+        let with_data = idx.memory_bytes();
+        assert!(with_data > 0);
+        idx.clear();
+        assert_eq!(idx.memory_bytes(), 0);
     }
 
     #[test]

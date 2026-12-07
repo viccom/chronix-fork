@@ -97,6 +97,97 @@ async fn memtable_overwrite_wins_through_sql() {
     assert_eq!(value_of(&batches[0], "v"), Some(2.0));
 }
 
+/// A group the picker splits into several chunks must still be **registered**
+/// in ascending input-segment order, because registration order is what the
+/// read path resolves last-write-wins on (`sort_merge_dedup` lets the higher
+/// batch index win). Bounding the pass by individual *tasks* — which is what the
+/// pass selection used to do — can dispatch the newer chunk first, so the older
+/// value registers last and wins a query.
+///
+/// Shape: 5 segments, duplicate `(series, ts)` in segment **1** (old) and
+/// segment **5** (new). Any split into two or more chunks separates them, so the
+/// assertion genuinely depends on the dispatch order.
+#[test]
+fn a_split_group_still_registers_in_ascending_segment_order() {
+    const ROWS_PER_SEGMENT: i64 = 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let config = ChronixConfig::builder()
+        .data_dir(dir.path())
+        // The cap is a *decoded footprint* estimate, `rows x (columns x 8 + 156)`,
+        // i.e. ~172 B/row here, while the executor rejects on **actual** decoded
+        // bytes (~24 B/row measured). The estimate is deliberately conservative,
+        // so a cap that reliably splits a 5-segment group leaves every chunk well
+        // under the executor's refusal threshold: splitting is forced without any
+        // task failing (which is the point of the cap unit fix; see the plan's
+        // DEV-1 / S1-c notes).
+        .compaction_max_input_bytes(400 * 1024)
+        .compaction_count_trigger(2)
+        // `one_pass` compacts only when the interval is non-zero, so zero keeps
+        // the background thread from grabbing the single-pass guard and making
+        // the explicit `compact()` below (and its task count) non-deterministic.
+        .maintenance_interval(std::time::Duration::ZERO)
+        .build()
+        .unwrap();
+    let db = Chronix::open(config).unwrap();
+    let key = SeriesKey::new("m", tags! { "h" => "a" }).unwrap();
+
+    for segment in 0..5 {
+        for row in 0..ROWS_PER_SEGMENT {
+            let ts = segment * 1_000_000 + row + 1_000;
+            db.insert(&Point::new(key.clone(), fields! { "v" => 1.0 }, ts).unwrap())
+                .unwrap();
+        }
+        // The duplicate: old value in the first segment, new value in the last.
+        if segment == 0 {
+            db.insert(&Point::new(key.clone(), fields! { "v" => 1.0 }, 42).unwrap())
+                .unwrap();
+        }
+        if segment == 4 {
+            db.insert(&Point::new(key.clone(), fields! { "v" => 2.0 }, 42).unwrap())
+                .unwrap();
+        }
+        db.flush().unwrap();
+    }
+
+    let plan = db.query().measurement("m").range(42, 42).build().unwrap();
+
+    // Baseline before any merge: segment 5 was registered last, so 2.0 wins.
+    let before = db.execute(&plan).unwrap();
+    assert_eq!(before.num_rows(), 1, "the duplicate must dedup to one row");
+    assert_eq!(value_of(&before, "v"), Some(2.0), "pre-compaction baseline");
+    let inputs = db.statistics().segment_count;
+
+    db.compact().unwrap();
+
+    // **本测试必须真的走过「一组被切成多块」这条路**，否则它只是在重复
+    // `later_segment_wins_over_earlier_segment`，是一个永远为真的装饰。
+    let completed = db.statistics().compaction_tasks_completed_total;
+    assert!(
+        completed >= 2,
+        "compaction 只完成 {completed} 个任务（输入 {inputs} 段），说明这组没有被切分，\
+         本测试没有覆盖到 split-group 路径"
+    );
+
+    let after = db.execute(&plan).unwrap();
+    assert_eq!(
+        value_of(&after, "v"),
+        Some(2.0),
+        "compaction registered {} inputs in {} tasks; a split group whose chunks \
+         were reordered by task size would let the older value win",
+        inputs,
+        completed
+    );
+
+    let streamed = db.execute_stream(&plan).unwrap();
+    let streamed_total: usize = streamed.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(streamed_total, 1, "both read paths see one deduped row");
+    assert_eq!(
+        value_of(&streamed[0], "v"),
+        Some(2.0),
+        "execute_stream() must agree with execute() after a split compaction"
+    );
+}
+
 /// Two flushed segments: the later flush must win in both read paths.
 #[test]
 fn later_segment_wins_over_earlier_segment() {

@@ -109,6 +109,10 @@ pub struct BatchStream<'a> {
     /// with them — see `db::leases`. Never read; released on drop,
     /// including when a `LIMIT` abandons the remaining buckets.
     _segment_lease: super::leases::SegmentLease<'a>,
+    /// Keeps `statistics().active_queries` accurate for the stream's life.
+    _query_guard: super::ActiveQueryGuard<'a>,
+    /// Counts the memtable batch the stream holds until it is consumed.
+    _query_bytes_guard: super::InflightBytesGuard<'a>,
 }
 
 impl BatchStream<'_> {
@@ -298,6 +302,13 @@ impl BatchStream<'_> {
             }
         }
 
+        let source_bytes: usize = sources
+            .iter()
+            .map(arrow::record_batch::RecordBatch::get_array_memory_size)
+            .sum();
+        let _sources_inflight =
+            super::InflightBytesGuard::new(&self.db.query_inflight_bytes, source_bytes);
+
         if sources.is_empty() {
             return Ok(Vec::new());
         }
@@ -446,6 +457,12 @@ impl Chronix {
             ));
         }
 
+        let query_guard = super::ActiveQueryGuard::acquire(
+            &self.active_queries,
+            self.config.max_active_queries,
+            self.config.query_timeout,
+        )?;
+
         let (measurement, tag_filters, projection, time_range) = extract_scan(plan)
             .ok_or_else(|| DbError::Internal("invalid query plan: no scan node found".into()))?;
 
@@ -466,10 +483,32 @@ impl Chronix {
         // omission: every delete flushes the memtables before it scans, so a
         // tombstone can only ever refer to data that is already in a segment.
         let memtable_points: Vec<chronix_core::Point> =
-            self.shards
-                .scan_measurement(measurement, time_range.start, time_range.end);
+            if let Some(key) = self.complete_series_key(measurement, tag_filters) {
+                self.shards.scan(&key, time_range.start, time_range.end)
+            } else {
+                self.shards
+                    .scan_measurement(measurement, time_range.start, time_range.end)
+            };
+        let memtable_bytes = memtable_points
+            .iter()
+            .map(|point| {
+                std::mem::size_of::<chronix_core::Point>()
+                    + point.series_key().measurement().len()
+                    + point
+                        .series_key()
+                        .tags()
+                        .iter()
+                        .map(|(key, value)| key.len() + value.len())
+                        .sum::<usize>()
+            })
+            .sum();
+        let _memtable_inflight =
+            super::InflightBytesGuard::new(&self.query_inflight_bytes, memtable_bytes);
         let memtable_batch = chronix_query::points_to_record_batch(&memtable_points)?;
         drop(memtable_points);
+        let memtable_batch_bytes = memtable_batch.get_array_memory_size();
+        let query_bytes_guard =
+            super::InflightBytesGuard::new(&self.query_inflight_bytes, memtable_batch_bytes);
 
         let (matching_entries, pruning_stats, segment_lease) =
             self.prune_segments(measurement, tag_filters, time_range);
@@ -513,6 +552,8 @@ impl Chronix {
             },
             pruning_stats,
             _segment_lease: segment_lease,
+            _query_guard: query_guard,
+            _query_bytes_guard: query_bytes_guard,
         })
     }
 }

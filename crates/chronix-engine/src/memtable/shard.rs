@@ -349,6 +349,16 @@ impl ShardRouter {
             .sum()
     }
 
+    /// Estimated bytes held by frozen memtables across all shards.
+    #[must_use]
+    pub fn frozen_memory(&self) -> usize {
+        self.shards
+            .read()
+            .values()
+            .map(|e| e.controller.frozen_memory())
+            .sum()
+    }
+
     /// Heap bytes held by every memtable's string interner.
     ///
     /// Not included in [`total_memory`](Self::total_memory), which counts rows

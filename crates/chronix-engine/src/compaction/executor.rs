@@ -60,6 +60,8 @@ pub struct CompactionExecutor {
     /// task is rejected with `CompactionError::InputTooLarge`.
     /// 0 = unlimited.
     max_input_bytes: u64,
+    /// Leave per-output fsync to the caller's chunk-level `syncfs`.
+    defer_sync: bool,
     /// Per-column encryption: what to write with, and what to read with.
     ///
     /// Kept as one field rather than two, so the two cannot be configured
@@ -81,6 +83,7 @@ impl Default for CompactionExecutor {
             zstd_level: 3,
             task_timeout: DEFAULT_TASK_TIMEOUT,
             max_input_bytes: 0,
+            defer_sync: false,
             #[cfg(feature = "field-encryption")]
             field_encryption: None,
         }
@@ -105,6 +108,7 @@ impl CompactionExecutor {
             zstd_level,
             task_timeout: DEFAULT_TASK_TIMEOUT,
             max_input_bytes: 0,
+            defer_sync: false,
             #[cfg(feature = "field-encryption")]
             field_encryption: None,
         }
@@ -159,6 +163,17 @@ impl CompactionExecutor {
     #[must_use]
     pub fn with_max_input_bytes(mut self, limit: u64) -> Self {
         self.max_input_bytes = limit;
+        self
+    }
+
+    /// Defer segment and directory fsync to a caller that batches outputs.
+    ///
+    /// The caller must invoke
+    /// [`sync_directory`](crate::segment::writer::sync_directory) before
+    /// registering the outputs in a durable catalog.
+    #[must_use]
+    pub fn with_deferred_sync(mut self, deferred: bool) -> Self {
+        self.defer_sync = deferred;
         self
     }
 
@@ -451,7 +466,8 @@ impl CompactionExecutor {
             ..Default::default()
         };
 
-        let mut writer = SegmentWriter::new(task.output_path(), config)?;
+        let mut writer =
+            SegmentWriter::new(task.output_path(), config)?.with_deferred_sync(self.defer_sync);
         let meta: std::result::Result<_, CompactionError> =
             (|| Ok(writer.finalize_batches(&output_chunks, measurement, &tag_columns)?))();
 

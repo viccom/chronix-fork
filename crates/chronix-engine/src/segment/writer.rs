@@ -58,6 +58,16 @@ use crate::segment::error::{Result, SegmentError};
 use crate::segment::header::{SegmentFooter, SegmentHeader, VERSION};
 use crate::segment::metadata::{ColumnBlockMeta, ColumnMeta, SegmentMetadata, data_types, roles};
 use crate::segment::stats::ColumnStats;
+
+/// Flush a directory entry after a batch of files has been `fdatasync`ed.
+///
+/// The individual output files still get `sync_data`; only their directory
+/// entry is deferred to this one call. This preserves the data-before-catalog
+/// ordering without paying 154 directory fsyncs per compaction pass.
+pub fn sync_directory(path: &Path) -> Result<()> {
+    std::fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
 use crate::segment::validity::ValidityBuilder;
 
 /// Output of a row-group write pass:
@@ -202,6 +212,8 @@ pub struct SegmentWriter {
     /// Accumulated points from all `write_rows` calls.
     points: Vec<Point>,
     finalized: bool,
+    /// Defer only the directory fsync to the caller's batch sync.
+    deferred_sync: bool,
 }
 
 impl SegmentWriter {
@@ -216,7 +228,20 @@ impl SegmentWriter {
             config,
             points: Vec::new(),
             finalized: false,
+            deferred_sync: false,
         })
+    }
+
+    /// Defer the directory fsync to a caller that batches many outputs.
+    ///
+    /// The file is still `sync_data`-flushed and atomically renamed before
+    /// this method returns; only the directory entry is left to the caller.
+    /// The caller must call [`sync_directory`] before registering the outputs
+    /// in a durable catalog.
+    #[must_use]
+    pub fn with_deferred_sync(mut self, deferred: bool) -> Self {
+        self.deferred_sync = deferred;
+        self
     }
 
     /// Write a batch of rows to the segment.
@@ -404,7 +429,11 @@ impl SegmentWriter {
 
             // Flush and fsync
             writer.flush()?;
-            writer.get_ref().sync_all()?;
+            if self.deferred_sync {
+                writer.get_ref().sync_data()?;
+            } else {
+                writer.get_ref().sync_all()?;
+            }
             drop(writer);
 
             // Atomic rename
@@ -436,7 +465,9 @@ impl SegmentWriter {
                 // Fsync parent directory for rename durability.
                 // Failure here means the rename may not survive a power
                 // loss, so propagate the error to the caller.
-                if let Some(parent) = self.path.parent() {
+                if !self.deferred_sync
+                    && let Some(parent) = self.path.parent()
+                {
                     let dir = std::fs::File::open(parent).map_err(|e| {
                         SegmentError::Io(std::io::Error::new(
                             e.kind(),
@@ -606,7 +637,11 @@ impl SegmentWriter {
 
             // Flush and fsync
             writer.flush()?;
-            writer.get_ref().sync_all()?;
+            if self.deferred_sync {
+                writer.get_ref().sync_data()?;
+            } else {
+                writer.get_ref().sync_all()?;
+            }
             drop(writer);
 
             // Atomic rename
@@ -636,7 +671,9 @@ impl SegmentWriter {
                 self.finalized = true;
 
                 // Fsync parent directory for rename durability.
-                if let Some(parent) = self.path.parent() {
+                if !self.deferred_sync
+                    && let Some(parent) = self.path.parent()
+                {
                     let dir = std::fs::File::open(parent).map_err(|e| {
                         SegmentError::Io(std::io::Error::new(
                             e.kind(),
@@ -2066,6 +2103,26 @@ mod tests {
         let key = SeriesKey::new("cpu_usage", tags).unwrap();
         let fields = BTreeMap::from([("cpu".to_string(), FieldValue::F64(cpu))]);
         Point::new(key, fields, ts).unwrap()
+    }
+
+    #[test]
+    fn deferred_sync_publishes_a_readable_segment_after_the_chunk_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deferred.csx");
+        let points: Vec<Point> = (0..10)
+            .map(|i| make_point("srv", 40.0 + i as f64, 1_000 + i))
+            .collect();
+        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default())
+            .unwrap()
+            .with_deferred_sync(true);
+        writer.write_rows(&points).unwrap();
+        let meta = writer.finalize().unwrap();
+        assert_eq!(meta.row_count, 10);
+        assert!(path.exists(), "deferred mode still renames the temp file");
+
+        sync_directory(dir.path()).unwrap();
+        let reader = SegmentReader::open(&path).unwrap();
+        assert_eq!(reader.read_all().unwrap().num_rows(), 10);
     }
 
     #[test]

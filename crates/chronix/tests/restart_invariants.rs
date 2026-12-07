@@ -398,6 +398,34 @@ fn orphaned_segment_files_are_removed_at_open() {
     db.close().unwrap();
 }
 
+/// A crash can also leave the writer's `.tmp` file behind before rename.
+/// It has no catalog entry by construction, so the open sweep must remove it
+/// just like an orphaned `.csx`.
+#[test]
+fn orphaned_tmp_files_are_removed_at_open() {
+    let dir = TempDir::new().unwrap();
+    let cfg = || {
+        ChronixConfig::builder()
+            .data_dir(dir.path())
+            .build()
+            .unwrap()
+    };
+    let orphan;
+    {
+        let db = Chronix::open(cfg()).unwrap();
+        db.insert(&point("m", "a", 1_000_000_000, 1.0)).unwrap();
+        db.flush().unwrap();
+        let shard_dir = dir.path().join("segments").join("shard_0");
+        orphan = shard_dir.join("seg_interrupted.tmp");
+        std::fs::write(&orphan, b"partial segment").unwrap();
+        db.close().unwrap();
+    }
+    let db = Chronix::open(cfg()).unwrap();
+    assert!(!orphan.exists(), "the orphaned .tmp file was not removed");
+    assert_eq!(count_rows(&db, "m"), 1);
+    db.close().unwrap();
+}
+
 /// A delete's WAL record needs no replay — its tombstones are in the
 /// catalog — so a clean close after a delete is still replay-free.
 #[test]

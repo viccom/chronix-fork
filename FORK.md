@@ -71,6 +71,70 @@ the wall, because the block is *duration of a compaction pass*, not size.
    enough to move the workload from disk-bound 93.6k/s to the gate rate without
    changing `PerBatch` durability.
 
+### Added since item 7 (2026-12-06/07, working tree — not yet committed)
+
+Full rationale and evidence: `rs-iot/docs/designs/
+2026-12-05-history-chronix-memory-and-segment-convergence-plan.md`
+(§6 execution records, §「实施偏差」DEV-1…DEV-9).
+
+8. **Segment lifecycle and scheduling** — `db/lifecycle.rs`, `db/mod.rs`,
+   `maintenance.rs`, `chronix-engine/src/index/catalog.rs`.
+   No forced flush per pass; per-pass time budget; per-chunk registration so a
+   finished merge is visible (and its inputs reclaimable) without waiting for the
+   slowest task; one catalog fsync per chunk instead of per output;
+   interruptible shutdown with `.tmp` sweep; `trim_allocator` at the end of a
+   flush or compaction pass.
+9. **Configurable compaction policy** — `chronix-core/src/config.rs`,
+   `compaction/picker.rs`. `compaction_strategy` (`hybrid` default, `twcs`,
+   `size-tiered`) and `compaction_size_tier_threshold` are now settable; sealed
+   shards use a count trigger of 2.
+10. **Last-write-wins ordering is now a real invariant** — `db/lifecycle.rs`,
+    `compaction/picker.rs`. **Correctness fix, both directions needed.**
+    The read path resolves duplicate `(series, timestamp)` by *catalog position*
+    (`stream.rs` `build_buckets` restores catalog order; `sort_merge_dedup` lets the
+    higher batch index win), so registration order *is* write order. Two paths
+    could break it: pass selection used to sort/rotate/truncate **individual
+    tasks**, which split a group's chunks and could dispatch the newer chunk first;
+    and `pick_size_tiered` emitted a group's multi-tier chunks in tier order
+    (Tiny→Small→Medium→Large), which is unrelated to segment age. Selection is now
+    group-atomic (`select_pass_tasks`, `task_group_key`) and size-tiered tasks are
+    emitted in ascending input-segment order. Regression: 5 unit tests in
+    `pass_selection_tests`, 1 picker ordering test, and
+    `lww_consistency::a_split_group_still_registers_in_ascending_segment_order`,
+    which drives the real `flush -> compact -> execute/execute_stream` path.
+11. **Memory accounting units** — `db/lifecycle.rs`, `db/mod.rs`,
+    `chronix-core/src/config.rs`.
+    `compaction_inflight_bytes` and the `compaction_max_inflight_bytes` budget were
+    both denominated in the **compressed** on-disk size of a task's inputs. Measured
+    on profile A at 100k/s, a running pass reported ~8 MiB while its RSS increment
+    over the quiet baseline was ~707 MiB (86x), so no value an operator could set
+    would ever bind, and the "bound the transient working set" knob was inert. Both
+    now use `estimated_task_footprint_bytes` (`rows x (columns x 8 + 156)`), the same
+    conservative unit the per-task cap splits on. **Breaking for observability**: the
+    `chronix_compaction_inflight_bytes` gauge changes unit and reads ~2 orders of
+    magnitude higher for the same work. Note this is *not* a breaking change for
+    anyone outside this tree: neither gauge exists in either repo's HEAD, and the
+    deployed instance does not export the family at all, so no dashboard or alert
+    can have depended on the old reading.
+    **It is a behaviour change, and whether it binds cannot be predicted statically
+    (I got this wrong three times, so the earlier sizing table is withdrawn).** The
+    budget compares against the footprint sum of *all tasks selected for the pass*,
+    which needs "rows read per pass" — and that is not derivable from the write
+    arrival rate, because size-tiered re-merges already-merged segments
+    (write amplification). Parsing 844 real segment headers in a profile A dataset
+    shows a bimodal size distribution: fresh p50 = 4,509 rows, compacted
+    p50 = 896,370 rows (~200x apart; 99.5% of rows live in compacted segments).
+    A pass of only fresh segments estimates 0.29 GiB; any re-merged content moves
+    that by orders of magnitude. Do **not** reason "N segments/group => X GiB".
+    Also do not compare against the RSS increment during a pass: that reflects only
+    the `max_par` = 8 concurrently executing tasks, while the budget is the whole
+    ~184-task pass (~23x structure difference).
+    Resolving it needs measurement: read the new-basis gauge directly, plus
+    `compaction_deferred_tasks` / `max_segments_per_group`.
+    Separately, `transient_memory_bytes()` no longer adds `flush_inflight_bytes`,
+    because `memtable_memory_bytes` is already "active + frozen": summing both
+    double-counted the frozen memtable and let accounting exceed `RssAnon`.
+
 ## Verified on this fork (16 vCPU / 31 GiB dev box, `-j 2`)
 
 | Gate | Result |
@@ -90,12 +154,18 @@ the wall, because the block is *duration of a compaction pass*, not size.
 | 30-min mixed from a 15k-segment state (stress, not clean-start) | 170.3 QPS / p99 573.2 ms / **215.8k rows/s**; writes 180,025,500 / **99,985/s**, 0 err, 0 rejected; segments 15,003→16,093; RSS ~5.8 GiB |
 | kill -9 PerBatch (989 ACKed batches) | PASS, all complete after WAL replay |
 | Retention/compaction (scaled) | PASS, directory shrinks, recent reads intact |
-| chronix lib tests | 291 passed, 3 ignored |
-| chronix-engine tests | 363 unit + 4 integration passed |
-| chronix-core tests | 245 passed |
-| full `chronix` suite, default features (lib + 59 integration binaries) | **745 passed, 0 failed, 3 ignored** |
+| chronix lib tests | 304 passed, 0 failed, 3 ignored (re-measured 2026-12-07, incl. DEV-1/DEV-3/DEV-9 tests) |
+| chronix-engine tests | 376 unit + 4 integration = **380 passed, 0 failed** (re-measured 2026-12-07, incl. DEV-2 ordering + cap-unit tests) |
+| chronix-core tests | **247 passed, 0 failed** (re-measured 2026-12-07; +2 vs the old 245) |
+| **full §4 canonical gate**: `cargo test -p chronix-core -p chronix-engine -p chronix` (lib + 59 integration binaries) | **1390 passed, 0 failed, 3 ignored** across 64 binaries — re-measured 2026-12-07 05:46 after items 8–11 |
+
+> The 1390 above is the post-change §4 gate (`rc_full=0`, log
+> `/tmp/stage4c-tests-20261207-034830.log`, inner `/tmp/s4c-full.log`);
+> per-crate 763 (chronix lib+integration) + 247 (core) + 380 (engine) = 1390.
+> The 3 ignored are the manual long-load soaks, not skipped failures.
 | `cargo fmt --all --check` + `clippy -D warnings` (core/engine/chronix, all targets) | clean |
-| `cargo check` Linux / `cargo xwin` Windows-msvc (workspace default members) / apple-darwin (POC linking this fork) | all exit 0 |
+| `cargo check` Linux / `cargo xwin` Windows-msvc (workspace default members) / apple-darwin (POC linking this fork) | all exit 0 — **measured before items 8–11; not re-run since** |
+| platform gating after items 8–11 (code review, 2026-12-07) | the new code adds **no** new `cfg` gates: `trim_allocator` is `#[cfg(target_os = "linux")]` with an empty non-Linux definition, `with_deferred_sync(cfg!(...))` and `if cfg!(target_os = "linux")` are *expressions* that compile on every target, and DEV-9's unit conversions are platform-independent |
 
 ## Read records/s target (derived from mainstream reference)
 

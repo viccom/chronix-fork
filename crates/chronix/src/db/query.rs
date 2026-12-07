@@ -1135,6 +1135,27 @@ impl super::Chronix {
         (series_key, tag_keys)
     }
 
+    /// Return a complete series key only when the tag filters name every tag
+    /// in the measurement schema.
+    pub(super) fn complete_series_key(
+        &self,
+        measurement: &str,
+        tag_filters: &[chronix_query::plan::TagFilter],
+    ) -> Option<SeriesKey> {
+        if tag_filters.is_empty() {
+            return None;
+        }
+        let schema = self.schema(measurement)?;
+        if !schema
+            .tag_names()
+            .iter()
+            .all(|tag| tag_filters.iter().any(|filter| filter.key == *tag))
+        {
+            return None;
+        }
+        Self::build_series_key(measurement, tag_filters).0
+    }
+
     /// Extract unique series keys from a `RecordBatch` by inspecting tag columns.
     ///
     /// Identifies tag columns via Arrow field metadata (`role=tag`) or falls

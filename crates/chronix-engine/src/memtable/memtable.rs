@@ -1021,6 +1021,30 @@ mod tests {
         assert_eq!(result[0].timestamp(), 200);
     }
 
+    #[test]
+    fn measurement_batches_are_delivered_in_bounded_chunks() {
+        let mt = Memtable::new();
+        for measurement in ["m0", "m1", "m2", "m3", "m4"] {
+            for i in 0..3 {
+                mt.insert(&make_point(measurement, "a", i * 100, i as f64))
+                    .unwrap();
+            }
+        }
+
+        let mut chunk_sizes = Vec::new();
+        let mut measurements = Vec::new();
+        mt.for_each_measurement_batch(2, |batches| {
+            chunk_sizes.push(batches.len());
+            measurements.extend(batches.into_iter().map(|batch| batch.measurement));
+            Ok::<(), MemtableError>(())
+        })
+        .unwrap();
+
+        assert!(chunk_sizes.iter().all(|size| *size <= 2));
+        measurements.sort();
+        assert_eq!(measurements, ["m0", "m1", "m2", "m3", "m4"]);
+    }
+
     /// Regression test: two distinct series with the same FNV-1a hash
     /// and timestamp must both be stored and retrievable (no silent
     /// overwrite).
@@ -1458,6 +1482,79 @@ impl MeasurementBuilder {
 }
 
 impl Memtable {
+    /// Build one measurement's Arrow batch from the skip-list.
+    ///
+    /// The measurement index gives the series hashes; each hash is one
+    /// contiguous skip-list range. The measurement-name check keeps a hash
+    /// collision from pulling another measurement's rows into this batch.
+    fn measurement_batch(&self, measurement: &str) -> Option<MeasurementBatch> {
+        let mut hashes: Vec<u64> = self
+            .measurement_index
+            .get(measurement)?
+            .iter()
+            .copied()
+            .collect();
+        hashes.sort_unstable();
+
+        let mut builder = MeasurementBuilder::new();
+        for hash in hashes {
+            let start = MemtableKey::lower_bound(hash, i64::MIN);
+            let end = MemtableKey::upper_bound(hash, i64::MAX);
+            for entry in self.data.range(start..=end) {
+                if &*entry.value().measurement == measurement {
+                    builder.push(entry.key(), entry.value());
+                }
+            }
+        }
+        builder.finish(measurement)
+    }
+
+    /// Hand the flush path at most `max_batch` measurement batches at a time.
+    ///
+    /// A whole-memtable `Vec<MeasurementBatch>` keeps every measurement's
+    /// Arrow builders and finished columns alive together. At 154
+    /// measurements that is a second copy of the memtable, which is the
+    /// peak this callback exists to avoid: each chunk is built, written and
+    /// dropped before the next one is materialised.
+    ///
+    /// Measurements are delivered in sorted order, matching the order of
+    /// [`to_record_batches`](Self::to_record_batches).
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever `consume` returns. A failed chunk leaves the
+    /// memtable untouched.
+    pub fn for_each_measurement_batch<F, E>(
+        &self,
+        max_batch: usize,
+        mut consume: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(Vec<MeasurementBatch>) -> std::result::Result<(), E>,
+    {
+        let max_batch = max_batch.max(1);
+        let mut measurements: Vec<Arc<str>> = self
+            .measurement_index
+            .iter()
+            .map(|entry| Arc::clone(entry.key()))
+            .collect();
+        measurements.sort_unstable();
+
+        let mut chunk = Vec::with_capacity(max_batch);
+        for measurement in measurements {
+            if let Some(batch) = self.measurement_batch(&measurement) {
+                chunk.push(batch);
+            }
+            if chunk.len() >= max_batch {
+                consume(std::mem::take(&mut chunk))?;
+            }
+        }
+        if !chunk.is_empty() {
+            consume(chunk)?;
+        }
+        Ok(())
+    }
+
     /// Every row, as one Arrow batch per measurement, built straight from
     /// the skip-list entries.
     ///

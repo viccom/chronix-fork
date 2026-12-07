@@ -6,6 +6,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use metrics::{counter, gauge, histogram};
 use tracing::{debug, info, warn};
 
+/// Return free glibc arenas to the OS after a large transient working set.
+///
+/// This is Linux-only and deliberately a no-op elsewhere: macOS/Windows do
+/// not expose `malloc_trim`, and the allocator A/B showed the glibc retained
+/// high-water mark is a Linux deployment concern.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "glibc malloc_trim is an FFI allocator call")]
+fn trim_allocator() {
+    // SAFETY: `malloc_trim` is a glibc allocator housekeeping call with no
+    // Rust-owned pointers crossing the boundary; a zero argument means
+    // "release all possible free pages".
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trim_allocator() {}
+
 use chronix_core::{SegmentState, ShardId};
 use chronix_engine::index::{CatalogColumnStats, SegmentCatalogEntry};
 use chronix_engine::memtable::FlushResult;
@@ -53,6 +72,7 @@ impl super::Chronix {
         // still unflushed and still cap it.
         self.raise_wal_floor_to_unflushed();
         self.shards.retire_idle_shards();
+        trim_allocator();
 
         histogram!("chronix_flush_duration_seconds").record(start.elapsed().as_secs_f64());
         match first_error {
@@ -737,9 +757,6 @@ impl super::Chronix {
         }
         let _guard = CompactionGuard(&self.compaction_running);
 
-        // Flush first so all memtable data is in segments
-        self.flush()?;
-
         // Rollups ride on the background pass whether or not anything gets
         // compacted: a bucket becomes final by time passing, not by segment
         // count — and a gateway writing a few megabytes an hour never
@@ -771,16 +788,70 @@ impl super::Chronix {
         };
 
         let segments_dir = self.config.data_dir.join("segments");
-        let tasks = self.compaction_picker.pick(&segments, &segments_dir);
-
+        let tasks = self.compaction_picker.pick_with_active_shard(
+            &segments,
+            &segments_dir,
+            self.shards.active_shard(),
+        );
+        // Bound the pass **by group**: a group split into chunks by the picker
+        // must be registered in ascending segment order, because registration
+        // order is what the read path resolves last-write-wins on. Sorting or
+        // rotating individual tasks, or letting one chunk of a group run while
+        // another waits for the next pass, would make an older value win a
+        // query. See `select_pass_tasks`.
+        let total_candidates = tasks.len();
+        let cursor = if self.config.compaction_max_tasks_per_pass > 0 {
+            self.compaction_task_cursor
+                .fetch_add(self.config.compaction_max_tasks_per_pass, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let tasks = select_pass_tasks(
+            tasks,
+            self.config.compaction_max_tasks_per_pass,
+            cursor,
+            self.config.compaction_max_inflight_bytes,
+        );
         // Emit compaction backlog metrics.
         let pending_input_segments: usize = tasks.iter().map(|t| t.input_segments.len()).sum();
         gauge!("chronix_compaction_pending_segments").set(pending_input_segments as f64);
         gauge!("chronix_compaction_pending_tasks").set(tasks.len() as f64);
+        self.compaction_pending_tasks
+            .store(tasks.len(), Ordering::Relaxed);
+        self.compaction_deferred_tasks.store(0, Ordering::Relaxed);
 
         if tasks.is_empty() {
             return Ok(0);
         }
+
+        // A **memory** signal has to be denominated in the bytes a merge
+        // actually holds, not in the compressed size of its inputs on disk.
+        // Measured on profile A at 100k/s: while a pass ran, this counter read
+        // ~8 MiB (median) against a ~707 MiB RSS increment over the quiet
+        // baseline, i.e. 86x low, so neither this gauge nor the
+        // `compaction_max_inflight_bytes` budget it shares could say anything
+        // about memory at any setting an operator would pick. See DEV-9.
+        //
+        // Registered for the **whole pass**, matching how
+        // `compaction_max_inflight_bytes` bounds selection: it is the footprint
+        // this pass committed, not the subset executing in the current chunk. It
+        // is therefore an upper bound for the pass, and it over-reads mid-pass —
+        // per-chunk registration releases each chunk's inputs as it lands, so
+        // actual RSS declines while this counter holds its pass total.
+        //
+        // Do not "fix" that by moving the guard into the chunk loop: the soak
+        // test's RSS-growth gate defines a compaction *pass* boundary by this
+        // counter returning to zero, and its threshold (400 MiB/h) was calibrated
+        // on that once-per-pass shape. Making the guard per-chunk would multiply
+        // those boundaries and invalidate the calibration.
+        let compaction_bytes = tasks
+            .iter()
+            .map(|task| {
+                usize::try_from(task.estimated_task_footprint_bytes()).unwrap_or(usize::MAX)
+            })
+            .fold(0_usize, usize::saturating_add);
+        let _compaction_inflight =
+            super::InflightBytesGuard::new(&self.compaction_inflight_bytes, compaction_bytes);
 
         let executor = CompactionExecutor::new(
             self.config.compression != chronix_core::CompressionCodec::None,
@@ -788,7 +859,9 @@ impl super::Chronix {
             65_536,
             self.config.compression,
             3,
-        );
+        )
+        .with_max_input_bytes(self.config.compaction_max_input_bytes as u64)
+        .with_deferred_sync(cfg!(target_os = "linux"));
         // A compaction reads segments and writes a new one, so it has to
         // carry both halves of the encryption or it decrypts the inputs and
         // writes the column back in plaintext.
@@ -800,6 +873,8 @@ impl super::Chronix {
         };
         let tombstones = self.tombstones.read().clone();
         let mut completed = 0;
+        let mut merged_segments = 0;
+        let mut input_lease = input_lease;
         let compaction_start = std::time::Instant::now();
 
         // Ensure output directories exist before spawning threads.
@@ -812,9 +887,20 @@ impl super::Chronix {
         // Run compaction I/O in parallel — each task operates on a unique
         // (shard_id, measurement) combination, so there is zero data overlap.
         let max_par = self.config.compaction_concurrency.max(1);
-        let execution_results: Vec<_> = std::thread::scope(|s| {
-            let mut all_results = Vec::with_capacity(tasks.len());
-            for chunk in tasks.chunks(max_par) {
+        let mut processed = 0usize;
+        let pass_result: Result<()> = std::thread::scope(|s| {
+            for (chunk_index, chunk) in tasks.chunks(max_par).enumerate() {
+                if self.stop_maintenance.load(Ordering::Relaxed)
+                    || (!self.config.compaction_pass_budget.is_zero()
+                        && compaction_start.elapsed() >= self.config.compaction_pass_budget)
+                {
+                    self.compaction_deferred_tasks.store(
+                        tasks.len().saturating_sub(chunk_index * max_par),
+                        Ordering::Relaxed,
+                    );
+                    debug!("compaction pass stopped; deferring remaining tasks");
+                    break;
+                }
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|task| {
@@ -823,172 +909,43 @@ impl super::Chronix {
                         s.spawn(move || executor.execute(task, tombstones))
                     })
                     .collect();
+                let mut chunk_results = Vec::with_capacity(chunk.len());
                 for h in handles {
-                    all_results.push(h.join().unwrap_or_else(|_| {
+                    chunk_results.push(h.join().unwrap_or_else(|_| {
                         Err(chronix_engine::compaction::CompactionError::Internal(
                             "compaction thread panicked".into(),
                         ))
                     }));
                 }
+                self.apply_compaction_results(
+                    chunk,
+                    chunk_results,
+                    &mut input_lease,
+                    &mut completed,
+                    &mut merged_segments,
+                )?;
+                processed += chunk.len();
             }
-            all_results
+            Ok(())
         });
-        // Every input has been read; from here the pass only opens outputs.
         drop(input_lease);
-
-        // Process results sequentially — catalog/index updates require
-        // write locks and must not race.
-        for (task, result) in tasks.iter().zip(execution_results) {
-            match result {
-                Ok(meta) if meta.row_count == 0 => {
-                    // All rows tombstoned — no output segment to register,
-                    // so the inputs are simply retired.
-                    self.retire_segments(&task.input_segments);
-
-                    info!(
-                        shard = %task.shard_id,
-                        input = task.input_segments.len(),
-                        "Compaction: all rows tombstoned — input segments cleaned up"
-                    );
-                    completed += 1;
-                }
-                Ok(meta) => {
-                    // Register the new compacted segment
-                    let segment_id = {
-                        let mut catalog = self.catalog.write();
-                        let seg_id = catalog.next_segment_id();
-
-                        let col_stats: Vec<CatalogColumnStats> = match self.open_segment(&meta.path)
-                        {
-                            Ok(reader) => reader
-                                .column_metadata()
-                                .iter()
-                                .map(|cm| CatalogColumnStats {
-                                    name: cm.name.clone(),
-                                    data_type: cm.data_type,
-                                    role: cm.role,
-                                    decimal_scale: cm.decimal_scale,
-                                    stats: cm.stats.clone(),
-                                })
-                                .collect(),
-                            Err(e) => {
-                                warn!(
-                                    segment = %meta.path.display(),
-                                    error = %e,
-                                    "Could not read column stats for compacted segment"
-                                );
-                                Vec::new()
-                            }
-                        };
-
-                        let entry = SegmentCatalogEntry {
-                            segment_id: seg_id,
-                            shard_id: task.shard_id,
-                            measurement: task.input_segments[0].measurement.clone(),
-                            file: task.output.clone(),
-                            min_timestamp: meta.min_timestamp,
-                            max_timestamp: meta.max_timestamp,
-                            row_count: meta.row_count,
-                            series_count: meta.series_count,
-                            byte_size: meta.byte_size,
-                            row_group_count: meta.row_group_count,
-                            column_count: meta.column_count,
-                            column_stats: col_stats,
-                            state: SegmentState::Active,
-                        };
-                        // Output in, inputs out, tombstones retargeted — one
-                        // step, so a delete issued during the merge keeps
-                        // masking the rows the merge carried over.
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let inputs: Vec<chronix_core::SegmentId> =
-                            task.input_segments.iter().map(|s| s.segment_id).collect();
-                        catalog.complete_compaction(entry, &inputs, now_ms)?;
-                        // Keep the in-memory set in step with the catalog's.
-                        self.tombstones.write().extend_to_compaction_output(
-                            &inputs.iter().map(|i| i.0).collect::<Vec<_>>(),
-                            seg_id.0,
-                        );
-
-                        seg_id
-                    };
-
-                    // The writer already knows the compacted segment's
-                    // series; persist them beside it before the old index
-                    // entries go, so a concurrent tag-filtered query never
-                    // sees a window with neither.
-                    if let Err(e) = chronix_engine::index::series_index::write(
-                        &meta.path,
-                        &meta.series_keys,
-                        chronix_engine::index::series_index::SegmentStamp::of(&meta.header),
-                    ) {
-                        warn!(
-                            segment = %meta.path.display(),
-                            error = %e,
-                            "Failed to write series index for compacted segment"
-                        );
-                    }
-
-                    // Clean up the inputs' derived index entries. Their
-                    // files are kept until the reclamation below.
-                    {
-                        let mut blooms = self.blooms.write();
-                        for input in &task.input_segments {
-                            blooms.remove(&input.segment_id.0);
-                            self.segment_cache.invalidate_segment(input.segment_id);
-                        }
-                    }
-
-                    // Atomically swap old tag index entries with new ones —
-                    // no window where concurrent queries miss data.
-                    let tag_pairs =
-                        chronix_engine::index::series_index::tag_pairs(&meta.series_keys);
-                    if !tag_pairs.is_empty() {
-                        let old_ids: Vec<chronix_core::SegmentId> =
-                            task.input_segments.iter().map(|s| s.segment_id).collect();
-                        self.tag_index
-                            .replace_segments(&old_ids, segment_id, &tag_pairs);
-                    }
-                    if let Some(bloom) =
-                        chronix_engine::index::series_index::bloom(&meta.series_keys)
-                    {
-                        self.blooms.write().insert(segment_id.0, bloom);
-                    }
-
-                    // The inputs are already out of every query — the catalog
-                    // swap above retired them in one transaction with the
-                    // output, which is what keeps a delete issued mid-merge
-                    // masking the rows the merge carried over. Their bytes go
-                    // now unless a scan snapshotted them first, in which case
-                    // the next `gc()` finishes the job.
-                    self.reclaim_retired(&task.input_segments);
-
-                    info!(
-                        shard = %task.shard_id,
-                        input = task.input_segments.len(),
-                        output_rows = meta.row_count,
-                        output_bytes = meta.byte_size,
-                        "Compaction task completed"
-                    );
-                    completed += 1;
-                }
-                Err(e) => {
-                    warn!(
-                        shard = %task.shard_id,
-                        error = %e,
-                        "Compaction task failed"
-                    );
-                }
-            }
-        }
+        self.compaction_last_duration_ms.store(
+            u64::try_from(compaction_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.compaction_tasks_completed_total
+            .fetch_add(completed as u64, Ordering::Relaxed);
+        self.compaction_pending_tasks.store(0, Ordering::Relaxed);
+        self.compaction_deferred_tasks.store(
+            total_candidates.saturating_sub(processed),
+            Ordering::Relaxed,
+        );
+        pass_result?;
 
         if completed > 0 {
             info!(tasks = completed, "Compaction pass completed");
 
             // Emit compaction metrics.
-            let merged_segments: usize = tasks.iter().map(|t| t.input_segments.len()).sum();
             counter!("chronix_compaction_segments_merged_total").increment(merged_segments as u64);
             counter!("chronix_compaction_tasks_completed_total").increment(completed as u64);
             histogram!("chronix_compaction_duration_seconds")
@@ -1002,6 +959,7 @@ impl super::Chronix {
             // afterwards is therefore the one moment a tombstone can be
             // proven dead.
             self.gc_tombstones();
+            trim_allocator();
         }
 
         if completed > 0 {
@@ -1020,6 +978,187 @@ impl super::Chronix {
         }
 
         Ok(completed)
+    }
+
+    /// Register and reclaim one completed compaction chunk.
+    ///
+    /// Catalog/index writes stay serial, but a finished chunk no longer waits
+    /// for the slowest task in the pass. Releasing its input lease before
+    /// `retire_segments`/`reclaim_retired` lets the catalog and filesystem
+    /// drop those inputs while later chunks are still running.
+    fn apply_compaction_results(
+        &self,
+        tasks: &[chronix_engine::compaction::CompactionTask],
+        results: Vec<
+            std::result::Result<
+                chronix_engine::segment::writer::SegmentMeta,
+                chronix_engine::compaction::CompactionError,
+            >,
+        >,
+        input_lease: &mut super::leases::SegmentLease<'_>,
+        completed: &mut usize,
+        merged_segments: &mut usize,
+    ) -> Result<()> {
+        let output_count = results
+            .iter()
+            .filter(|result| matches!(result, Ok(meta) if meta.row_count > 0))
+            .count();
+        let segment_ids = if output_count == 0 {
+            Vec::new()
+        } else {
+            self.catalog.write().reserve_segment_ids(output_count)
+        };
+        let mut segment_ids = segment_ids.into_iter();
+        let now_ms = super::unix_ms_now();
+        let mut outputs = Vec::with_capacity(output_count);
+        let mut successes: Vec<(
+            &chronix_engine::compaction::CompactionTask,
+            chronix_engine::segment::writer::SegmentMeta,
+            chronix_core::SegmentId,
+            Vec<chronix_core::SegmentId>,
+        )> = Vec::with_capacity(output_count);
+        let mut zero_rows = Vec::new();
+        let mut zero_row_tasks = 0usize;
+
+        for (task, result) in tasks.iter().zip(results) {
+            let inputs: Vec<chronix_core::SegmentId> =
+                task.input_segments.iter().map(|s| s.segment_id).collect();
+            match result {
+                Ok(meta) if meta.row_count == 0 => {
+                    // All rows tombstoned — no output segment to register,
+                    // so the inputs are simply retired. Releasing the lease
+                    // before the batched retirement lets the files go now.
+                    input_lease.release(&inputs);
+                    *merged_segments += inputs.len();
+                    zero_row_tasks += 1;
+                    zero_rows.extend(task.input_segments.iter().cloned());
+                }
+                Ok(meta) => {
+                    let Some(segment_id) = segment_ids.next() else {
+                        return Err(DbError::Internal(
+                            "compaction reserved fewer segment ids than outputs".into(),
+                        ));
+                    };
+                    let col_stats: Vec<CatalogColumnStats> = match self.open_segment(&meta.path) {
+                        Ok(reader) => reader
+                            .column_metadata()
+                            .iter()
+                            .map(|cm| CatalogColumnStats {
+                                name: cm.name.clone(),
+                                data_type: cm.data_type,
+                                role: cm.role,
+                                decimal_scale: cm.decimal_scale,
+                                stats: cm.stats.clone(),
+                            })
+                            .collect(),
+                        Err(e) => {
+                            warn!(
+                                segment = %meta.path.display(),
+                                error = %e,
+                                "Could not read column stats for compacted segment"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    let entry = SegmentCatalogEntry {
+                        segment_id,
+                        shard_id: task.shard_id,
+                        measurement: task.input_segments[0].measurement.clone(),
+                        file: task.output.clone(),
+                        min_timestamp: meta.min_timestamp,
+                        max_timestamp: meta.max_timestamp,
+                        row_count: meta.row_count,
+                        series_count: meta.series_count,
+                        byte_size: meta.byte_size,
+                        row_group_count: meta.row_group_count,
+                        column_count: meta.column_count,
+                        column_stats: col_stats,
+                        state: SegmentState::Active,
+                    };
+                    outputs.push((entry, inputs.clone(), now_ms));
+                    successes.push((task, meta, segment_id, inputs));
+                }
+                Err(e) => {
+                    self.compaction_task_failures_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        shard = %task.shard_id,
+                        error = %e,
+                        "Compaction task failed"
+                    );
+                }
+            }
+        }
+
+        // One durable catalog transition per completed chunk. Per-output
+        // `complete_compaction` paid one fsync per measurement, which made a
+        // 154-measurement pass take tens of seconds on a mechanical disk.
+        if !outputs.is_empty() {
+            if cfg!(target_os = "linux") {
+                chronix_engine::segment::writer::sync_directory(&self.segments_dir())?;
+            }
+            self.catalog.write().complete_compactions(&outputs)?;
+        }
+
+        if !zero_rows.is_empty() {
+            self.retire_segments(&zero_rows);
+            *completed += zero_row_tasks;
+            info!(
+                tasks = zero_row_tasks,
+                "Compaction: tombstoned chunks cleaned up"
+            );
+        }
+
+        for (task, meta, segment_id, inputs) in successes {
+            // The writer already knows the compacted segment's series;
+            // persist them beside it before the old index entries go, so a
+            // concurrent tag-filtered query never sees a window with neither.
+            if let Err(e) = chronix_engine::index::series_index::write(
+                &meta.path,
+                &meta.series_keys,
+                chronix_engine::index::series_index::SegmentStamp::of(&meta.header),
+            ) {
+                warn!(
+                    segment = %meta.path.display(),
+                    error = %e,
+                    "Failed to write series index for compacted segment"
+                );
+            }
+
+            {
+                let mut blooms = self.blooms.write();
+                for input in &task.input_segments {
+                    blooms.remove(&input.segment_id.0);
+                    self.segment_cache.invalidate_segment(input.segment_id);
+                }
+            }
+
+            let tag_pairs = chronix_engine::index::series_index::tag_pairs(&meta.series_keys);
+            if !tag_pairs.is_empty() {
+                self.tag_index
+                    .replace_segments(&inputs, segment_id, &tag_pairs);
+            }
+            if let Some(bloom) = chronix_engine::index::series_index::bloom(&meta.series_keys) {
+                self.blooms.write().insert(segment_id.0, bloom);
+            }
+
+            // `complete_compactions` already retired the inputs in the same
+            // transaction as the output; release this chunk's claim before
+            // trying to unlink them.
+            input_lease.release(&inputs);
+            *merged_segments += inputs.len();
+            self.reclaim_retired(&task.input_segments);
+
+            info!(
+                shard = %task.shard_id,
+                input = task.input_segments.len(),
+                output_rows = meta.row_count,
+                output_bytes = meta.byte_size,
+                "Compaction task completed"
+            );
+            *completed += 1;
+        }
+        Ok(())
     }
 
     /// Retire a set of segments.
@@ -1360,6 +1499,9 @@ impl super::Chronix {
     #[allow(clippy::too_many_lines)]
     pub fn flush_shard(&self, shard_id: ShardId) -> Result<Vec<FlushResult>> {
         self.ensure_writable("flush")?;
+        let flush_bytes = self.shards.total_memory();
+        let _flush_inflight =
+            super::InflightBytesGuard::new(&self.flush_inflight_bytes, flush_bytes);
         let shard_flush_start = std::time::Instant::now();
         let outcome = self.shards.flush_shard_with(shard_id, |results| {
             self.register_flushed(shard_id, results)
@@ -1574,6 +1716,116 @@ impl Retired {
     }
 }
 
+/// The `(shard, measurement)` a compaction task belongs to.
+///
+/// The picker emits a split group as consecutive tasks in ascending input
+/// segment order, and registration order is what the read path uses to decide
+/// last-write-wins (`sort_merge_dedup` lets the higher batch index win, and
+/// batch index follows the order `reserve_segment_ids()` handed out ids). So
+/// two tasks of one group must never be reordered relative to each other,
+/// and one must never run in a pass the other misses.
+#[must_use]
+fn task_group_key(task: &chronix_engine::compaction::CompactionTask) -> (ShardId, &str) {
+    (
+        task.shard_id,
+        task.input_segments
+            .first()
+            .map(|s| s.measurement.as_str())
+            .unwrap_or_default(),
+    )
+}
+
+/// Bound one compaction pass to `max_tasks` tasks **without splitting a group**.
+///
+/// Groups are ordered by how much backlog they carry (most segments first, so
+/// write backpressure eases soonest); within a band of equal backlog the
+/// rotation `cursor` advances so no group is starved, and the band as a whole
+/// rotates — rotating individual tasks would separate a group's chunks.
+///
+/// `max_inflight_bytes` is likewise applied a group at a time: it stops at a
+/// group boundary, so a group that starts gets finished. Returns the selected
+/// tasks in dispatch order.
+///
+/// `max_inflight_bytes` is denominated in the task's **estimated decoded
+/// footprint** (`estimated_task_footprint_bytes`), matching the unit the cap is
+/// split on and the unit `compaction_inflight_bytes` reports. It is deliberately
+/// *not* the compressed on-disk `byte_size`: that made the knob inert, since a
+/// pass whose real working set measured ~707 MiB reported ~8 MiB and could
+/// therefore never reach any byte budget an operator would set. See DEV-9.
+#[must_use]
+pub(crate) fn select_pass_tasks(
+    tasks: Vec<chronix_engine::compaction::CompactionTask>,
+    max_tasks: usize,
+    cursor: usize,
+    max_inflight_bytes: usize,
+) -> Vec<chronix_engine::compaction::CompactionTask> {
+    // Group while preserving each group's internal (ascending segment) order.
+    let mut order: Vec<(ShardId, String)> = Vec::new();
+    let mut groups: BTreeMap<(ShardId, String), Vec<chronix_engine::compaction::CompactionTask>> =
+        BTreeMap::new();
+    for task in tasks {
+        // Owned key: `task_group_key` borrows the measurement out of the task.
+        let (shard, measurement) = task_group_key(&task);
+        let key = (shard, measurement.to_string());
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(task);
+    }
+
+    let backlog = |tasks: &[_]| -> usize {
+        tasks
+            .iter()
+            .map(|t: &chronix_engine::compaction::CompactionTask| t.input_segments.len())
+            .sum()
+    };
+    // Stable sort by descending backlog; `order` keeps ties in picker order so
+    // the rotation below is the only thing that can change tie order.
+    order.sort_by(|a, b| backlog(&groups[b]).cmp(&backlog(&groups[a])));
+
+    // Rotate whole groups inside each equal-backlog band.
+    let mut band_start = 0;
+    while band_start < order.len() {
+        let severity = backlog(&groups[&order[band_start]]);
+        let mut band_end = band_start + 1;
+        while band_end < order.len() && backlog(&groups[&order[band_end]]) == severity {
+            band_end += 1;
+        }
+        let len = band_end - band_start;
+        let shift = cursor % len;
+        order[band_start..band_end].rotate_left(shift);
+        band_start = band_end;
+    }
+
+    let mut selected = Vec::new();
+    let mut inflight = 0_u64;
+    for key in order {
+        let group = groups
+            .remove(&key)
+            .expect("every key came from a group that was just inserted");
+        let bytes: u64 = group
+            .iter()
+            .map(chronix_engine::compaction::CompactionTask::estimated_task_footprint_bytes)
+            .sum();
+        // `max_tasks` and `max_inflight_bytes` are soft bounds with a floor of
+        // one whole group. A bound smaller than the smallest group must not
+        // starve the queue: refusing everything makes every pass return zero
+        // forever, and the split groups cannot be trimmed to fit without
+        // reordering a group's chunks, which is the bug this function exists to
+        // prevent. A slightly long pass beats a database that never converges.
+        let room = selected.is_empty()
+            || (max_tasks == 0 || selected.len() + group.len() <= max_tasks)
+                && (max_inflight_bytes == 0
+                    || inflight.saturating_add(bytes) <= max_inflight_bytes as u64);
+        if !room {
+            break;
+        }
+        inflight = inflight.saturating_add(bytes);
+        selected.extend(group);
+    }
+    selected
+}
+
 /// The measurement a plan ultimately scans.
 ///
 /// `QueryPlan` is a plain enum with no accessors, and every shape wraps a
@@ -1587,5 +1839,319 @@ fn scan_measurement(plan: &QueryPlan) -> String {
         | QueryPlan::Aggregate { source, .. }
         | QueryPlan::Downsample { source, .. } => scan_measurement(source),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod pass_selection_tests {
+    use super::select_pass_tasks;
+    use chronix_core::{SegmentFile, SegmentId, ShardId};
+    use chronix_engine::compaction::{CompactionLevel, CompactionTask};
+    use chronix_engine::index::SegmentCatalogEntry;
+
+    fn entry(id: u64, shard: i64, measurement: &str, bytes: u64) -> SegmentCatalogEntry {
+        SegmentCatalogEntry {
+            segment_id: SegmentId(id),
+            shard_id: ShardId(shard),
+            measurement: measurement.to_string(),
+            file: SegmentFile::new(ShardId(shard), &format!("seg_{id}.csx")).unwrap(),
+            min_timestamp: 0,
+            max_timestamp: 100,
+            row_count: 10,
+            series_count: 1,
+            byte_size: bytes,
+            row_group_count: 1,
+            column_count: 1,
+            column_stats: Vec::new(),
+            state: chronix_core::SegmentState::Active,
+        }
+    }
+
+    /// One chunk of a split group. `segments` are ascending input ids, which is
+    /// the order the picker emits and the order registration must follow.
+    fn task(shard: i64, measurement: &str, ids: &[u64]) -> CompactionTask {
+        CompactionTask {
+            shard_id: ShardId(shard),
+            input_segments: ids
+                .iter()
+                .map(|&id| entry(id, shard, measurement, 100))
+                .collect(),
+            source_level: CompactionLevel::L0,
+            target_level: CompactionLevel::L1,
+            segments_dir: std::path::PathBuf::from("/out"),
+            output: SegmentFile::new(ShardId(shard), "merged.csx").unwrap(),
+        }
+    }
+
+    fn keys(tasks: &[CompactionTask]) -> Vec<(i64, String, Vec<u64>)> {
+        tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.shard_id.0,
+                    t.input_segments[0].measurement.clone(),
+                    t.input_segments.iter().map(|s| s.segment_id.0).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// A group the picker split into chunks must stay contiguous **and** in
+    /// ascending segment order after bounding the pass. Registration order is
+    /// what the read path uses for last-write-wins (`sort_merge_dedup` lets the
+    /// higher batch index win), so reordering chunks makes an older value win
+    /// a query. This is the invariant the previous per-task sort/rotate broke.
+    #[test]
+    fn a_split_group_stays_contiguous_and_in_segment_order() {
+        // The **newer** chunk is the bigger one, which is the shape that broke:
+        // sorting tasks by descending segment count hoisted `[3, 4, 5]` (newest
+        // data) in front of `[1, 2]` (oldest), so the older chunk registered
+        // later and won reads. Under the group-atomic rule the picker's
+        // ascending order survives.
+        let tasks = vec![
+            task(0, "hot", &[1, 2]),
+            task(0, "hot", &[3, 4, 5]),
+            task(0, "cold", &[6]),
+            task(0, "cold", &[7]),
+        ];
+        let out = select_pass_tasks(tasks, 4, 0, 0);
+        let got = keys(&out);
+        let hot: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, m, _))| m == "hot")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hot.len(), 2, "both chunks of `hot` must run in this pass");
+        assert_eq!(
+            hot[1],
+            hot[0] + 1,
+            "a group's chunks must stay adjacent or a later chunk registers first: {got:?}"
+        );
+        assert_eq!(
+            got[hot[0]].2,
+            vec![1, 2],
+            "the older chunk must be dispatched before the newer one: {got:?}"
+        );
+    }
+
+    /// Pins down *why* the group-atomic rule exists, by running the comparator
+    /// this function replaced over the same fixture and showing it picks the
+    /// wrong order. Without this, the passing test above could be read as
+    /// "the new code happens to work" rather than "the old code was broken".
+    ///
+    /// The legacy selection sorted individual tasks by descending segment count
+    /// (`tasks.sort_by_key(|t| Reverse(t.input_segments.len()))`). A newer chunk
+    /// is normally the bigger one, because that is what accumulated more
+    /// flushes, so that comparator systematically hoisted newer data ahead of
+    /// older data within a split group.
+    #[test]
+    fn the_legacy_per_task_sort_is_what_broke_last_write_wins() {
+        // An array, not a `vec!`: clippy's `useless_vec` flags a `vec!` whose
+        // only mutation is in-place sorting, which an array supports too.
+        let mut tasks = [
+            task(0, "hot", &[1, 2]),
+            task(0, "hot", &[3, 4, 5]),
+            task(0, "cold", &[6]),
+            task(0, "cold", &[7]),
+        ];
+
+        // Legacy behaviour, verbatim.
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.input_segments.len()));
+        let legacy: Vec<Vec<u64>> = tasks
+            .iter()
+            .map(|t| t.input_segments.iter().map(|s| s.segment_id.0).collect())
+            .collect();
+        assert_eq!(
+            legacy,
+            vec![vec![3, 4, 5], vec![1, 2], vec![6], vec![7]],
+            "the comparator must hoist the newer `hot` chunk first; if this ever \
+             stops being true the fixture no longer demonstrates the hazard"
+        );
+        // Registration order is what the read path resolves last-write-wins on,
+        // so [3,4,5] (new value) registering before [1,2] (old value) means the
+        // OLD value wins the duplicate. That is the bug.
+        let hot_first_old = legacy
+            .iter()
+            .position(|ids| ids == &vec![1_u64, 2])
+            .expect("old chunk present");
+        let hot_first_new = legacy
+            .iter()
+            .position(|ids| ids == &vec![3_u64, 4, 5])
+            .expect("new chunk present");
+        assert!(
+            hot_first_new < hot_first_old,
+            "legacy order put the older chunk first, so it no longer reproduces \
+             the bug this test exists to document: {legacy:?}"
+        );
+
+        // Fixed behaviour on the identical input: the group keeps picker order.
+        let fixed = keys(&select_pass_tasks(
+            vec![
+                task(0, "hot", &[1, 2]),
+                task(0, "hot", &[3, 4, 5]),
+                task(0, "cold", &[6]),
+                task(0, "cold", &[7]),
+            ],
+            4,
+            0,
+            0,
+        ));
+        let fixed_ids: Vec<Vec<u64>> = fixed.iter().map(|(_, _, ids)| ids.clone()).collect();
+        assert_eq!(
+            fixed_ids,
+            vec![vec![1_u64, 2], vec![3, 4, 5], vec![6], vec![7]],
+            "group-atomic selection must dispatch old-then-new"
+        );
+    }
+
+    /// Truncating to `max_tasks` must never take one chunk of a group and leave
+    /// its sibling for the next pass: the sibling would then be registered
+    /// later and win reads despite being the older data.
+    #[test]
+    fn a_group_is_never_split_across_passes() {
+        let tasks = vec![
+            task(0, "a", &[1, 2]),
+            task(0, "a", &[3, 4]),
+            task(0, "a", &[5, 6]),
+            task(1, "b", &[7, 8]),
+        ];
+        // `max = 1` is the interesting one: no group fits, so the floor has to
+        // let the most-backlogged group through whole rather than return empty.
+        let key = |t: &CompactionTask| (t.shard_id.0, t.input_segments[0].measurement.clone());
+        let mut totals: std::collections::HashMap<(i64, String), usize> =
+            std::collections::HashMap::new();
+        for t in &tasks {
+            *totals.entry(key(t)).or_default() += 1;
+        }
+        for max in [1_usize, 2, 3, 4, 5] {
+            let out = select_pass_tasks(tasks.clone(), max, 0, 0);
+            assert!(
+                !out.is_empty(),
+                "cap={max}: a bounded pass must never return zero work while groups are ready"
+            );
+            let mut per_group: std::collections::HashMap<(i64, String), usize> =
+                std::collections::HashMap::new();
+            for t in &out {
+                *per_group.entry(key(t)).or_default() += 1;
+            }
+            for (group, taken) in per_group {
+                assert_eq!(
+                    taken, totals[&group],
+                    "cap={max} took {taken} of group {group:?}'s {} chunks: {out:?}",
+                    totals[&group],
+                );
+            }
+        }
+    }
+
+    /// Rotation exists so a starved band gets its turn, and it must move whole
+    /// groups: rotating inside a band is fine, rotating tasks is not.
+    #[test]
+    fn rotation_moves_groups_not_chunks_and_covers_every_group_across_passes() {
+        let tasks: Vec<CompactionTask> = (0..4)
+            .flat_map(|g| {
+                let m = format!("m{g}");
+                vec![
+                    task(0, &m, &[g * 10 + 1, g * 10 + 2]),
+                    task(0, &m, &[g * 10 + 3]),
+                ]
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for cursor in 0..4 {
+            let out = select_pass_tasks(tasks.clone(), 4, cursor, 0);
+            assert_eq!(out.len(), 4, "cursor={cursor} must take both groups whole");
+            for t in &out {
+                seen.insert(t.input_segments[0].measurement.clone());
+            }
+        }
+        assert_eq!(seen.len(), 4, "every group must get a turn");
+    }
+
+    /// Footprint estimate for one fixture segment: `row_count` is 10 and
+    /// `column_count` is 1, so `10 * (1 * 8 + 156)`.
+    const FIXTURE_FOOTPRINT_PER_SEGMENT: u64 = 10 * (8 + 156);
+
+    /// The inflight budget is applied a group at a time for the same reason,
+    /// and the first group still gets through when it alone exceeds the budget
+    /// — refusing everything would stop convergence entirely.
+    #[test]
+    fn inflight_budget_stops_at_group_boundaries() {
+        let tasks = vec![
+            task(0, "a", &[1, 2]),
+            task(0, "a", &[3, 4]),
+            task(1, "b", &[5, 6]),
+        ];
+        // Group `a` is 4 segments, `b` is 2, in *footprint* units — the budget is
+        // deliberately **not** denominated in the compressed `byte_size` the
+        // fixture also carries (100/segment), because that is what made the knob
+        // inert: 6 compressed segments = 600 bytes would fit almost any real
+        // budget, while the working set those segments actually take is the
+        // footprint. `FIXTURE_FOOTPRINT_PER_SEGMENT * 4` is `a`, `* 6` is `a`+`b`.
+        let a_foot = FIXTURE_FOOTPRINT_PER_SEGMENT * 4;
+        let ab_foot = FIXTURE_FOOTPRINT_PER_SEGMENT * 6;
+        assert!(
+            a_foot > 600 && ab_foot > 600,
+            "fixture must keep the two units distinguishable, otherwise this test              cannot tell footprint from compressed bytes"
+        );
+
+        // A budget that fits `a` but not `a`+`b` stops at the group boundary.
+        let out = select_pass_tasks(tasks.clone(), 0, 0, usize::try_from(a_foot).unwrap());
+        let got = keys(&out);
+        assert!(
+            got.iter().all(|(_, m, _)| m == "a"),
+            "budget must stop at the group boundary: {got:?}"
+        );
+        assert_eq!(got.len(), 2, "both chunks of `a` run together");
+
+        // The discriminating case: 600 is above the *compressed* total of every
+        // task (6 x 100), so a compressed-basis budget would admit all three
+        // tasks. Under the footprint basis it cannot even fit the first group,
+        // which still runs whole, and excludes `b`.
+        let out = select_pass_tasks(tasks.clone(), 0, 0, 600);
+        let got = keys(&out);
+        assert!(
+            got.iter().all(|(_, m, _)| m == "a"),
+            "a budget that only fits under the compressed reading must not let `b`              through under the footprint reading: {got:?}"
+        );
+        assert_eq!(got.len(), 2, "the first group runs whole regardless");
+
+        // A budget that fits everything admits everything.
+        let out = select_pass_tasks(tasks, 0, 0, usize::try_from(ab_foot).unwrap());
+        assert_eq!(out.len(), 3, "a=budget>=a+b takes every group");
+
+        // A budget that cannot even fit the first group still runs it.
+        let out = select_pass_tasks(vec![task(0, "a", &[1, 2]), task(1, "b", &[3, 4])], 0, 0, 1);
+        let got = keys(&out);
+        // `a` is one task here (two segments, so the picker would not split it),
+        // and `b` must be excluded even though the budget cannot fit `a` either.
+        assert_eq!(got.len(), 1, "the first group must not be starved");
+        assert!(
+            got.iter().all(|(_, m, _)| m == "a"),
+            "an impossible budget still runs the first group whole: {got:?}"
+        );
+    }
+
+    /// With no bound every task still runs, and dispatch order is still
+    /// most-backlogged-group-first (S3-2) — zero bounds mean "do not truncate",
+    /// not "skip the ordering". A group's own chunks keep ascending order.
+    #[test]
+    fn zero_bounds_run_everything_but_still_order_by_backlog() {
+        let tasks = vec![
+            task(1, "b", &[5]),
+            task(0, "a", &[1, 2]),
+            task(0, "a", &[3, 4, 5]),
+        ];
+        let out = keys(&select_pass_tasks(tasks, 0, 0, 0));
+        assert_eq!(
+            out,
+            vec![
+                (0, "a".to_string(), vec![1, 2]),
+                (0, "a".to_string(), vec![3, 4, 5]),
+                (1, "b".to_string(), vec![5]),
+            ],
+            "group `a` (5 segments) before `b` (1), chunks ascending inside",
+        );
     }
 }

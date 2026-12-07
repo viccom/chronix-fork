@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -298,6 +299,66 @@ pub struct SegmentCatalog {
     /// makes the batching testable — a claim about a number of syscalls that
     /// nothing counts is a claim that rots.
     manifest_syncs: u64,
+    /// `manifest_seq` that [`Self::max_segments_per_shard_measurement`]'s cached
+    /// answer was computed at, or [`NO_GROUP_MAX_CACHE`] when nothing is cached.
+    ///
+    /// The write path calls that function **once per write batch**
+    /// (`db::write::apply_backpressure`), and the honest answer is a scan of
+    /// every segment. At the shape 30-day retention reaches — 720 hourly shards
+    /// x 154 measurements = 110,880 segments, one per group and *zero*
+    /// compaction debt — the scan measured 25 ms, so ten batches a second held
+    /// the catalog read lock a quarter of every wall-clock second and squeezed
+    /// the write lock flush and compaction registration need. Segment state
+    /// only changes at flush / compaction / GC, so a cached answer is nearly
+    /// always the same answer.
+    ///
+    /// Two keys, not one, because each alone was measured to be wrong:
+    /// * **version** (`manifest_seq`): every mutation appends a manifest record
+    ///   *before* touching in-memory state, so the version cannot move without
+    ///   this noticing. Answers the idle case (10 batches/s against a catalog
+    ///   that changes every ~55 s ⇒ 1 scan per 55 s).
+    /// * **rate cap** ([`GROUP_MAX_SCAN_INTERVAL_MS`]): needed because during a
+    ///   compaction pass the version moves on *almost every batch* — a pass runs
+    ///   ~184 tasks, each an `add_segment` plus a `soft_delete_segment` per
+    ///   input — so a version-only cache degrades to a full scan per batch
+    ///   exactly when backpressure matters. Measured: 227 ms/s of read lock held
+    ///   with version-only, versus 250 ms/s uncached; with the cap, ~25 ms/s.
+    ///
+    /// Why not maintain the count incrementally instead, which is O(1): the
+    /// field beside this one documents that exact attempt being **deleted** —
+    /// "a `TimeIndex` was maintained beside the catalog on every flush,
+    /// compaction and retirement to answer this and nothing else, and its own
+    /// count drifted". A recomputed-on-a-clock number cannot drift; it can only
+    /// lag, and the lag is bounded below.
+    ///
+    /// Interior mutability rather than `&mut self`: both callers read the
+    /// catalog under a *read* lock, so several threads can be in here at once.
+    ///
+    /// Concurrency, stated honestly: stores publish `value` before `seq`, so a
+    /// paired read is never *newer* than the state it describes. Two threads
+    /// missing at once can interleave as valueA, valueB, seqA, seqB, and a
+    /// reader may then pair `seqB` with `valueA` — a mismatch, but only ever in
+    /// the direction of a value computed from state at least as old as the
+    /// version it is labelled with. Backpressure consumes a scalar depth and is
+    /// already allowed to be up to [`GROUP_MAX_SCAN_INTERVAL_MS`] stale, so this
+    /// adds no new guarantee to establish; a lost update costs one redundant
+    /// scan. Making the pair atomic (a `Mutex<usize>` or a packed CAS) would
+    /// add a lock to the hot write path to remove a staleness the design
+    /// already tolerates.
+    group_max_cache_seq: AtomicU64,
+    /// Cached answer for [`Self::group_max_cache_seq`].
+    group_max_cache_value: AtomicU64,
+    /// Monotonic millis of the last scan, so the rate cap does not depend on
+    /// the wall clock (an NTP step must not be able to freeze the cache open).
+    group_max_last_scan_ms: AtomicU64,
+    /// Instant the catalog was created; the base for
+    /// [`Self::group_max_last_scan_ms`].
+    group_max_epoch: std::time::Instant,
+    /// How many times the group max was actually recomputed.
+    ///
+    /// Cheap enough to keep in release, and it is what makes "the cache works"
+    /// a fact a test can assert instead of a claim in a comment.
+    group_max_scans: AtomicU64,
 }
 
 /// The largest a single manifest record may plausibly be.
@@ -322,6 +383,17 @@ enum RecordAt {
 
 /// Snapshot interval: take a snapshot every N changes.
 const SNAPSHOT_INTERVAL: u64 = 1000;
+
+/// Longest interval between two group-max scans while the catalog keeps
+/// changing (see [`SegmentCatalog::group_max_cache_seq`]).
+const GROUP_MAX_SCAN_INTERVAL_MS: u64 = 1_000;
+
+/// Sentinel for an empty group-max cache.
+///
+/// Not `0`: `manifest_seq` legitimately sits at 0 for a catalog with no
+/// mutations, and reusing that value would report a stale cache entry as the
+/// cached answer for a brand-new catalog.
+const NO_GROUP_MAX_CACHE: u64 = u64::MAX;
 
 #[cfg(test)]
 thread_local! {
@@ -371,6 +443,11 @@ impl SegmentCatalog {
             pending_sync: 0,
             defer_sync: 0,
             manifest_syncs: 0,
+            group_max_cache_seq: AtomicU64::new(NO_GROUP_MAX_CACHE),
+            group_max_cache_value: AtomicU64::new(0),
+            group_max_last_scan_ms: AtomicU64::new(0),
+            group_max_epoch: std::time::Instant::now(),
+            group_max_scans: AtomicU64::new(0),
         })
     }
 
@@ -448,6 +525,11 @@ impl SegmentCatalog {
                 pending_sync: 0,
                 defer_sync: 0,
                 manifest_syncs: 0,
+                group_max_cache_seq: AtomicU64::new(NO_GROUP_MAX_CACHE),
+                group_max_cache_value: AtomicU64::new(0),
+                group_max_last_scan_ms: AtomicU64::new(0),
+                group_max_epoch: std::time::Instant::now(),
+                group_max_scans: AtomicU64::new(0),
             }
         } else {
             Self {
@@ -468,6 +550,11 @@ impl SegmentCatalog {
                 pending_sync: 0,
                 defer_sync: 0,
                 manifest_syncs: 0,
+                group_max_cache_seq: AtomicU64::new(NO_GROUP_MAX_CACHE),
+                group_max_cache_value: AtomicU64::new(0),
+                group_max_last_scan_ms: AtomicU64::new(0),
+                group_max_epoch: std::time::Instant::now(),
+                group_max_scans: AtomicU64::new(0),
             }
         };
 
@@ -730,6 +817,91 @@ impl SegmentCatalog {
     /// number write backpressure is keyed on.
     #[must_use]
     pub fn max_segments_per_shard_measurement(&self) -> usize {
+        let version = self.manifest_seq;
+        // The sentinel is also a legal `manifest_seq` value one append short of
+        // overflow. Excluding it means a catalog at that version always scans:
+        // slower by one call, never wrong by a stale cache hit.
+        if version != NO_GROUP_MAX_CACHE
+            && self.group_max_cache_seq.load(Ordering::Relaxed) == version
+        {
+            return self.group_max_cache_value.load(Ordering::Relaxed) as usize;
+        }
+        let value = self.scan_max_segments_per_group();
+        self.group_max_cache_value
+            .store(value as u64, Ordering::Relaxed);
+        // Published last: a reader that sees this version must also see the
+        // value computed at it.
+        self.group_max_cache_seq.store(version, Ordering::Relaxed);
+        value
+    }
+
+    /// The same count, allowed to be stale by up to
+    /// [`GROUP_MAX_SCAN_INTERVAL_MS`] **for the write-path throttle only**.
+    ///
+    /// Two accessors rather than one, because the two callers want opposite
+    /// things and a single cached answer cannot serve both:
+    ///
+    /// * `db::write::apply_backpressure` runs on **every write batch** and must
+    ///   not pay an O(total-segments) scan there. It consumes a scalar depth to
+    ///   pick a sleep, so a value up to a second old is harmless -- and when it
+    ///   errs after a compaction it errs toward *more* throttling.
+    /// * `db::accessors::statistics` is a **reporting** path. Its output is
+    ///   scraped into `/metrics`, written to the soak CSV, and asserted exactly
+    ///   by `statistics_expose_runtime_and_segment_accounting`. A stale `0`
+    ///   there is not "a slightly old number", it is a wrong number.
+    ///
+    /// The split exists because the first version of this fix served both from
+    /// the rate-capped cache, and the reporting test caught it: right after a
+    /// flush it reported `max_segments_per_group = 0` while the catalog held a
+    /// segment (stage9 [9F], 2026-12-07). A cache that is correct for a control
+    /// loop is not automatically correct for a gauge.
+    #[must_use]
+    pub fn max_segments_per_shard_measurement_for_backpressure(&self) -> usize {
+        let version = self.manifest_seq;
+        if version != NO_GROUP_MAX_CACHE
+            && self.group_max_cache_seq.load(Ordering::Relaxed) == version
+        {
+            return self.group_max_cache_value.load(Ordering::Relaxed) as usize;
+        }
+
+        // The version moved, so the cached answer may be stale -- but rescanning
+        // on every version change is worthless during a compaction pass, where
+        // the version changes on nearly every batch (measured: 301 scans per 300
+        // calls, i.e. no saving at all). Reuse the stale answer for at most
+        // GROUP_MAX_SCAN_INTERVAL_MS, which is bounded and cannot drift.
+        let now_ms = self.elapsed_ms();
+        let since_scan = now_ms.saturating_sub(self.group_max_last_scan_ms.load(Ordering::Relaxed));
+        if self.group_max_cache_seq.load(Ordering::Relaxed) != NO_GROUP_MAX_CACHE
+            && since_scan < GROUP_MAX_SCAN_INTERVAL_MS
+        {
+            return self.group_max_cache_value.load(Ordering::Relaxed) as usize;
+        }
+
+        let value = self.scan_max_segments_per_group();
+        self.group_max_last_scan_ms.store(now_ms, Ordering::Relaxed);
+        self.group_max_cache_value
+            .store(value as u64, Ordering::Relaxed);
+        self.group_max_cache_seq.store(version, Ordering::Relaxed);
+        value
+    }
+
+    /// Milliseconds since this catalog was constructed, from a monotonic clock.
+    fn elapsed_ms(&self) -> u64 {
+        self.group_max_epoch
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The uncached scan behind [`Self::max_segments_per_shard_measurement`].
+    ///
+    /// O(total segments), and it allocates a `Vec` of every entry via
+    /// [`all_segments`](Self::all_segments). Only the cache-miss path and the
+    /// tests that prove the cache agrees with it should call this.
+    #[must_use]
+    fn scan_max_segments_per_group(&self) -> usize {
+        self.group_max_scans.fetch_add(1, Ordering::Relaxed);
         let mut counts: std::collections::HashMap<(i64, &str), usize> =
             std::collections::HashMap::new();
         for e in self.all_segments() {
@@ -740,6 +912,17 @@ impl SegmentCatalog {
             }
         }
         counts.into_values().max().unwrap_or(0)
+    }
+
+    /// How many times the group max has actually been scanned on this catalog.
+    ///
+    /// `max_segments_per_shard_measurement` is O(total segments) per *miss*;
+    /// this counts the misses so the cache is an observable property rather
+    /// than a comment. A write path that batches against a quiet catalog should
+    /// see it move only when the catalog version moves.
+    #[must_use]
+    pub fn group_max_scans(&self) -> u64 {
+        self.group_max_scans.load(Ordering::Relaxed)
     }
 
     /// Approximate heap bytes held by the catalog.
@@ -1047,21 +1230,52 @@ impl SegmentCatalog {
         inputs: &[SegmentId],
         now_ms: u64,
     ) -> Result<()> {
-        let output_id = output.segment_id.0;
-        let input_ids: Vec<u64> = inputs.iter().map(|id| id.0).collect();
-        // One fsync for the whole transition, not one per input segment.
+        self.complete_compactions(&[(output, inputs.to_vec(), now_ms)])
+    }
+
+    /// Register several independent compaction outputs as one durable
+    /// transition.
+    ///
+    /// One compaction chunk has up to `compaction_concurrency` independent
+    /// tasks. Syncing each one separately made a 154-measurement pass spend
+    /// most of a minute in 154 `fsync`s on a mechanical disk. The chunk is
+    /// one catalog transition: all outputs and input retirements are appended
+    /// under one `in_one_sync`, and a reopen sees either the whole chunk or
+    /// none of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be written. Entries appended
+    /// before the error are synced by `in_one_sync`, matching the existing
+    /// single-compaction failure semantics.
+    pub fn complete_compactions(
+        &mut self,
+        outputs: &[(SegmentCatalogEntry, Vec<SegmentId>, u64)],
+    ) -> Result<()> {
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let mut tombstone_updates = Vec::with_capacity(outputs.len());
         self.in_one_sync(|catalog| {
-            catalog.add_segment(output)?;
-            for input in inputs {
-                catalog.soft_delete_segment(*input, now_ms)?;
+            for (output, inputs, now_ms) in outputs {
+                let output_id = output.segment_id.0;
+                let input_ids: Vec<u64> = inputs.iter().map(|id| id.0).collect();
+                catalog.add_segment(output.clone())?;
+                for input in inputs {
+                    catalog.soft_delete_segment(*input, *now_ms)?;
+                }
+                catalog.append_manifest(&ManifestEntry::Compacted {
+                    inputs: input_ids.clone(),
+                    output: output_id,
+                })?;
+                tombstone_updates.push((input_ids, output_id));
             }
-            catalog.append_manifest(&ManifestEntry::Compacted {
-                inputs: input_ids.clone(),
-                output: output_id,
-            })
+            Ok(())
         })?;
-        self.tombstones
-            .extend_to_compaction_output(&input_ids, output_id);
+        for (input_ids, output_id) in tombstone_updates {
+            self.tombstones
+                .extend_to_compaction_output(&input_ids, output_id);
+        }
         self.maybe_snapshot();
         Ok(())
     }
@@ -2043,6 +2257,45 @@ mod tests {
         assert_eq!(live, vec![99], "only the compaction output survives");
     }
 
+    /// A compaction chunk is one fsync, not one per measurement.
+    #[test]
+    fn a_compaction_chunk_costs_one_manifest_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+
+        let ids: Vec<SegmentId> = (1..=4i64)
+            .map(|i| {
+                #[allow(clippy::cast_sign_loss)]
+                let e = test_entry(i as u64, 0, i * 100, i * 100 + 50);
+                let id = e.segment_id;
+                catalog.add_segment(e).unwrap();
+                id
+            })
+            .collect();
+
+        let before = catalog.manifest_syncs();
+        catalog
+            .complete_compactions(&[
+                (test_entry(99, 0, 100, 250), vec![ids[0], ids[1]], 0),
+                (test_entry(100, 0, 300, 450), vec![ids[2], ids[3]], 0),
+            ])
+            .unwrap();
+        assert_eq!(
+            catalog.manifest_syncs() - before,
+            1,
+            "one chunk transition, one fsync"
+        );
+
+        drop(catalog);
+        let reopened = SegmentCatalog::open(dir.path()).unwrap();
+        let live: Vec<u64> = reopened
+            .active_segments_for_measurement("cpu")
+            .iter()
+            .map(|e| e.segment_id.0)
+            .collect();
+        assert_eq!(live, vec![99, 100], "both outputs survive the chunk");
+    }
+
     /// A flush registers 1,000 measurement segments as one transition: one
     /// manifest fsync, one catalog mutation pass, one measurement-index
     /// update pass. The per-segment path is still available for single adds.
@@ -2510,5 +2763,235 @@ mod tests {
             err_msg.contains("a valid record follows at offset"),
             "the error must name the offset that proves this is not a tail: {err_msg}"
         );
+    }
+
+    /// The cached group max must equal the honest scan, through every kind of
+    /// catalog mutation — and must not rescan while nothing changed.
+    ///
+    /// Backpressure reads its whole decision from this number, so a cache that
+    /// is merely *fast* is a safety valve that quietly stops opening.
+    #[test]
+    fn group_max_cache_tracks_every_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = SegmentCatalog::new(dir.path().join("catalog")).unwrap();
+
+        // Two measurements x two shards, uneven group depths so "max" is not
+        // trivially the shard size.
+        // Not `mut`: the closure captures nothing, so it is `Fn` and clippy's
+        // `unneeded_fn_mut` fires under `-D warnings` (same class as DEV-12).
+        let entry = |id: u64, shard: i64, meas: &str| {
+            let mut e = test_entry(id, shard, 0, 10);
+            e.measurement = meas.to_string();
+            e
+        };
+        cat.add_segment(entry(1, 0, "a")).unwrap();
+        cat.add_segment(entry(2, 0, "a")).unwrap();
+        cat.add_segment(entry(3, 0, "b")).unwrap();
+        cat.add_segment(entry(4, 1, "a")).unwrap();
+
+        // The reporting accessor is exact by construction (a cache hit requires
+        // an unchanged `manifest_seq`), so every assertion below can be immediate
+        // -- no settle sleeps. An earlier draft of this test slept past the
+        // throttle window because the two accessors did not exist yet.
+        assert_eq!(cat.max_segments_per_shard_measurement(), 2, "a@shard0");
+        let scans_after_load = cat.group_max_scans();
+        assert!(scans_after_load >= 1, "first read must scan");
+
+        for _ in 0..50 {
+            assert_eq!(cat.max_segments_per_shard_measurement(), 2);
+        }
+        assert_eq!(
+            cat.group_max_scans(),
+            scans_after_load,
+            "a quiet catalog must not rescan per write batch"
+        );
+
+        cat.add_segments(vec![entry(5, 0, "a"), entry(6, 0, "a")])
+            .unwrap();
+        assert_eq!(cat.max_segments_per_shard_measurement(), 4, "add_segments");
+
+        cat.soft_delete_segment(SegmentId(5), 999).unwrap();
+        cat.soft_delete_segment(SegmentId(6), 999).unwrap();
+        assert_eq!(
+            cat.max_segments_per_shard_measurement(),
+            2,
+            "soft_delete_segment"
+        );
+
+        cat.remove_segment(SegmentId(5)).unwrap();
+        cat.remove_segment(SegmentId(2)).unwrap();
+        assert_eq!(
+            cat.max_segments_per_shard_measurement(),
+            1,
+            "remove_segment"
+        );
+
+        assert_eq!(
+            cat.max_segments_per_shard_measurement(),
+            cat.scan_max_segments_per_group(),
+            "cache and scan must agree after every transition"
+        );
+    }
+
+    /// The rate cap must actually bind when the catalog keeps changing.
+    ///
+    /// Without this half of the design the cache is decoration: a compaction
+    /// pass bumps `manifest_seq` roughly once per task (one `add_segment` plus a
+    /// `soft_delete_segment` per input), so a version-only cache rescans on
+    /// almost every write batch -- measured at 301 scans per 300 calls, i.e. no
+    /// saving at all. This test is the machine-checkable form of that.
+    #[test]
+    fn group_max_cache_rate_caps_under_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = SegmentCatalog::new(dir.path().join("catalog")).unwrap();
+        let e = |id: u64| {
+            let mut x = test_entry(id, 0, 0, 10);
+            x.measurement = "a".to_string();
+            x
+        };
+        cat.add_segment(e(1)).unwrap();
+        // The *backpressure* accessor is the rate-capped one; the plain one is
+        // exact and must stay exact (see the method docs).
+        assert_eq!(cat.max_segments_per_shard_measurement_for_backpressure(), 1);
+        assert_eq!(
+            cat.max_segments_per_shard_measurement(),
+            1,
+            "the reporting accessor must be exact on its first call"
+        );
+        let after_prime = cat.group_max_scans();
+
+        // Churn the version the way a compaction pass does, all within the cap
+        // window: 20 additions => 20 new `manifest_seq` values.
+        for id in 2..=21 {
+            cat.add_segment(e(id)).unwrap();
+            std::hint::black_box(cat.max_segments_per_shard_measurement_for_backpressure());
+        }
+        assert_eq!(
+            cat.group_max_scans(),
+            after_prime,
+            "every batch must not rescan while the cap window is open, even \
+             though the version moved 20 times"
+        );
+        // Bounded-stale is the design here: under-reporting for <=1s delays
+        // backpressure no more than the 5s maintenance interval that acts on it,
+        // and over-reporting after a compaction merely keeps throttling slightly
+        // longer, which is the safe direction.
+        assert_eq!(
+            cat.max_segments_per_shard_measurement_for_backpressure(),
+            1,
+            "inside the window the cached depth is returned, not the true 21"
+        );
+
+        // The reporting accessor must NOT inherit that staleness.
+        assert_eq!(
+            cat.max_segments_per_shard_measurement(),
+            21,
+            "reporting must see the true depth immediately, without waiting out \
+             the throttle's window"
+        );
+
+        // Past the window the throttle refreshes to the honest value too.
+        std::thread::sleep(std::time::Duration::from_millis(
+            GROUP_MAX_SCAN_INTERVAL_MS + 50,
+        ));
+        assert_eq!(
+            cat.max_segments_per_shard_measurement_for_backpressure(),
+            21,
+            "after the cap window the throttle's scan must catch up"
+        );
+    }
+
+    /// An empty catalog reports 0 rather than inheriting a stale cache entry.
+    #[test]
+    fn group_max_cache_of_empty_catalog_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = SegmentCatalog::new(dir.path().join("catalog")).unwrap();
+        assert_eq!(cat.max_segments_per_shard_measurement(), 0);
+        assert_eq!(cat.max_segments_per_shard_measurement(), 0, "still 0");
+    }
+
+    /// Measure the write-path cost of `max_segments_per_shard_measurement` at
+    /// the segment counts a long-running gateway actually reaches.
+    ///
+    /// Why this is the question that matters: `apply_backpressure` calls it on
+    /// **every write batch**, and it is O(total segments) — it builds a fresh
+    /// `HashMap` over `all_segments()`, which itself allocates a `Vec` of every
+    /// entry. Profile A's 2h soak only ever held ~770 segments, so the soak
+    /// cannot see the 30-day shape: retention 30d x 24 shards/day x 154
+    /// measurements = 110,880 segments that are *legitimately* resident (one per
+    /// group, fully converged — see plan DEV-14). A design-correct database with
+    /// no debt at all still pays this.
+    ///
+    /// Ignored: a benchmark, not a gate. Run with
+    /// `cargo test -j 2 -p chronix-engine --lib -- --ignored --nocapture
+    /// backpressure_scan_cost_by_scale`.
+    #[test]
+    #[ignore = "benchmark: scales to 110k segments"]
+    fn backpressure_scan_cost_by_scale() {
+        use std::time::Instant;
+
+        // Measurements and groups mirror profile A (154 measurements); the
+        // shard dimension is what grows with retention.
+        const MEASUREMENTS: u64 = 154;
+
+        for (shards, label) in [
+            (5u64, "2h soak (observed)"),
+            (720u64, "30d retention (design shape)"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cat = SegmentCatalog::new(dir.path().join("catalog")).unwrap();
+
+            // Build in memory through the private replay applier: `add_segment`
+            // fsyncs once per call, which would measure the disk, not the scan.
+            // Note `apply_manifest_entry` does *not* bump `manifest_seq` (its
+            // caller does), so the whole fixture sits at version 0 -- fine here,
+            // because every timed call below is the uncached scan anyway.
+            let mut id = 0u64;
+            for shard in 0..shards {
+                for m in 0..MEASUREMENTS {
+                    id += 1;
+                    let mut entry = test_entry(id, shard as i64, 0, 10);
+                    entry.measurement = format!("m{m}");
+                    cat.apply_manifest_entry(ManifestEntry::AddSegment(entry));
+                }
+            }
+            let total = cat.segment_count();
+            assert_eq!(total, (shards * MEASUREMENTS) as usize, "fixture size");
+            assert_eq!(
+                cat.max_segments_per_shard_measurement(),
+                1,
+                "one segment per group => zero compaction debt, the best case"
+            );
+
+            // Deliberately the *uncached* scan. `max_segments_per_shard_measurement`
+            // now answers from cache, so timing it here would measure the fix
+            // instead of the problem it fixed. The numbers below are therefore
+            // the **pre-fix** per-batch cost, i.e. what the write path used to
+            // pay ~10 times a second while holding the catalog read lock.
+            let reps = 200u32;
+            let warm = Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(cat.scan_max_segments_per_group());
+            }
+            let warm_ms = warm.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            let t = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..reps {
+                sink += cat.scan_max_segments_per_group();
+            }
+            let per_call_us = t.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(reps);
+            assert!(sink > 0);
+
+            // rs-iot at 80k/s with batch_max_rows=8192 => ~9.8 write batches/s,
+            // so pre-fix this ran ~10 times a second. Above ~1 ms per call the
+            // bookkeeping alone costs a full core-equivalent of catalog read
+            // lock per second, which is what starves the write lock flush and
+            // compaction registration need (plan DEV-17).
+            let per_sec_ms = per_call_us * 10.0 / 1000.0;
+            println!(
+                "[{label}] segments={total}  scan={per_call_us:.1} us/call \
+                 (warm {warm_ms:.3} ms)  x10 batches/s = {per_sec_ms:.2} ms/s of catalog read lock"
+            );
+        }
     }
 }

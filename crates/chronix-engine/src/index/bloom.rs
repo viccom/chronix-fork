@@ -171,6 +171,15 @@ impl SeriesBloomFilter {
         self.num_bits
     }
 
+    /// Heap bytes held by the bloom bit vector.
+    ///
+    /// The small fixed header lives inside the struct; this is the allocation
+    /// that scales with the number of series in a segment.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.bits.capacity() * std::mem::size_of::<u64>()
+    }
+
     /// Returns the number of hash functions.
     #[must_use]
     pub fn num_hashes(&self) -> u32 {
@@ -467,6 +476,15 @@ mod tests {
         assert!(
             (8.0..=12.0).contains(&bits_per_key),
             "bits_per_key = {bits_per_key:.1}, expected ~10"
+        );
+    }
+
+    #[test]
+    fn memory_bytes_reports_bitmap_storage() {
+        let bf = SeriesBloomFilter::new(10_000, 0.01);
+        assert!(
+            bf.memory_bytes() >= bf.bits.capacity() * std::mem::size_of::<u64>(),
+            "bloom memory accounting must include the bitmap words"
         );
     }
 }

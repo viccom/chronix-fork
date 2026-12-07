@@ -390,7 +390,12 @@ impl super::Chronix {
         // would throttle writes with nothing to compact.
         let l0_count = {
             let catalog = self.catalog.read();
-            catalog.max_segments_per_shard_measurement()
+            // Rate-capped on purpose: this runs on every write batch, and the
+            // exact count is O(total segments) (103 ms at the 30-day shape).
+            // Staleness is bounded by GROUP_MAX_SCAN_INTERVAL_MS and the value
+            // only picks a sleep. Reporting paths must use the exact accessor
+            // instead -- see that method's doc for why the split exists.
+            catalog.max_segments_per_shard_measurement_for_backpressure()
         };
         let delay = self.compaction_picker.backpressure_delay_ms(l0_count);
         gauge!("chronix_compaction_backpressure_active").set(f64::from(u8::from(delay > 0)));

@@ -202,6 +202,23 @@ impl fmt::Display for FloatEncoding {
     }
 }
 
+/// Compaction strategy selected by the picker.
+///
+/// `Hybrid` preserves the historical TWCS-first behaviour. `SizeTiered`
+/// merges only segments in the same size class, which avoids rewriting the
+/// entire history of a measurement on every count-triggered merge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompactionStrategy {
+    /// Count-based TWCS only.
+    Twcs,
+    /// Size-tiered only.
+    SizeTiered,
+    /// TWCS followed by size-tiered for groups TWCS did not select.
+    #[default]
+    Hybrid,
+}
+
 /// WAL configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -296,6 +313,27 @@ fn default_max_training() -> usize {
 }
 fn default_max_query_result_bytes() -> usize {
     256 * 1024 * 1024 // 256 MB
+}
+fn default_compaction_max_input_bytes() -> usize {
+    256 * 1024 * 1024 // 256 MiB
+}
+fn default_compaction_max_inflight_bytes() -> usize {
+    2 * 1024 * 1024 * 1024 // 2 GiB
+}
+fn default_compaction_max_tasks_per_pass() -> usize {
+    0 // 0 = unlimited, preserving the historical pass shape
+}
+fn default_compaction_pass_budget() -> Duration {
+    Duration::from_secs(30)
+}
+fn default_compaction_count_trigger() -> usize {
+    4
+}
+fn default_compaction_strategy() -> CompactionStrategy {
+    CompactionStrategy::Hybrid
+}
+fn default_compaction_size_tier_threshold() -> usize {
+    4
 }
 fn default_per_query_memory_limit() -> usize {
     256 * 1024 * 1024 // 256 MiB
@@ -570,6 +608,44 @@ pub struct ChronixConfig {
     pub lvc_measurements: Option<HashSet<String>>,
     /// Maximum concurrent compaction tasks (default: 2).
     pub compaction_concurrency: usize,
+    /// Maximum input bytes one compaction task may read (default: 256 MiB,
+    /// 0 = unlimited). The picker splits larger groups into multiple tasks.
+    #[serde(default = "default_compaction_max_input_bytes")]
+    pub compaction_max_input_bytes: usize,
+    /// Maximum compaction working set one pass may dispatch (default: 2 GiB,
+    /// 0 = unlimited). The remaining tasks are left for the next pass.
+    ///
+    /// Denominated in the **estimated decoded footprint**
+    /// (`CompactionTask::estimated_task_footprint_bytes`), *not* in the
+    /// compressed on-disk size of the inputs. A pass merges whole shards, so its
+    /// rows were only ~0.13 B/row on disk while the running task holds ~188 B/row
+    /// of side index: measuring the budget in compressed bytes let a ~707 MiB
+    /// working set read as 8 MiB, so no setting of this knob could ever bind.
+    /// The estimate is conservative (it over-reads the measured working set by
+    /// ~1.6x), which means a pass is split slightly early rather than being
+    /// admitted over its memory budget.
+    #[serde(default = "default_compaction_max_inflight_bytes")]
+    pub compaction_max_inflight_bytes: usize,
+    /// Maximum tasks one compaction pass may dispatch (0 = unlimited).
+    ///
+    /// A bounded pass keeps its duration below the flush interval; the rest
+    /// are deferred to the next pass. The picker cursor rotates so no group
+    /// is permanently starved.
+    #[serde(default = "default_compaction_max_tasks_per_pass")]
+    pub compaction_max_tasks_per_pass: usize,
+    /// Wall-clock budget for one compaction pass (default: 30s, zero = no cap).
+    #[serde(default = "default_compaction_pass_budget")]
+    pub compaction_pass_budget: Duration,
+    /// Number of active segments that triggers a TWCS merge (default: 4).
+    #[serde(default = "default_compaction_count_trigger")]
+    pub compaction_count_trigger: usize,
+    /// Compaction strategy: `twcs`, `size-tiered` or `hybrid` (default).
+    #[serde(default = "default_compaction_strategy")]
+    pub compaction_strategy: CompactionStrategy,
+    /// Segments in one size tier needed to trigger a size-tiered merge
+    /// (default: 4, range 2..=32).
+    #[serde(default = "default_compaction_size_tier_threshold")]
+    pub compaction_size_tier_threshold: usize,
     /// How often the built-in maintenance thread compacts, materialises
     /// rollups, collects garbage and enforces retention (default: 30 s).
     ///
@@ -585,6 +661,13 @@ pub struct ChronixConfig {
     /// Queries whose intermediate batches exceed this are aborted early.
     #[serde(default = "default_max_query_result_bytes")]
     pub max_query_result_bytes: usize,
+    /// Maximum queries that may hold a materialised scan at once.
+    ///
+    /// `0` keeps the historical unbounded behaviour. A positive value makes
+    /// `execute_iter` wait for a slot up to `query_timeout`, then return
+    /// `QueryTimeout`; it is an admission bound, not a query-time bound.
+    #[serde(default)]
+    pub max_active_queries: usize,
     /// Per-query memory budget in bytes (default: 256 MiB, 0 = unlimited).
     ///
     /// Each query execution creates a `MemoryTracker` with this
@@ -775,6 +858,30 @@ impl ChronixConfig {
                 message: "compaction_concurrency must be > 0".into(),
             });
         }
+        if self.compaction_max_tasks_per_pass > 4096 {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "compaction_max_tasks_per_pass must be <= 4096, got {}",
+                    self.compaction_max_tasks_per_pass
+                ),
+            });
+        }
+        if !(2..=32).contains(&self.compaction_count_trigger) {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "compaction_count_trigger must be in 2..=32, got {}",
+                    self.compaction_count_trigger
+                ),
+            });
+        }
+        if !(2..=32).contains(&self.compaction_size_tier_threshold) {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "compaction_size_tier_threshold must be in 2..=32, got {}",
+                    self.compaction_size_tier_threshold
+                ),
+            });
+        }
         if self.max_series_cardinality == 0 {
             return Err(ConfigError::Validation {
                 message: "max_series_cardinality must be > 0".into(),
@@ -834,6 +941,14 @@ pub struct ChronixConfigBuilder {
     read_only: bool,
     max_series_cardinality: usize,
     max_query_result_bytes: usize,
+    max_active_queries: usize,
+    compaction_max_input_bytes: usize,
+    compaction_max_inflight_bytes: usize,
+    compaction_max_tasks_per_pass: usize,
+    compaction_pass_budget: Duration,
+    compaction_count_trigger: usize,
+    compaction_strategy: CompactionStrategy,
+    compaction_size_tier_threshold: usize,
     per_query_memory_limit: usize,
     query_timeout: Duration,
     parallelism: Parallelism,
@@ -869,6 +984,14 @@ impl Default for ChronixConfigBuilder {
             read_only: false,
             max_series_cardinality: 1_000_000,
             max_query_result_bytes: default_max_query_result_bytes(),
+            max_active_queries: 0,
+            compaction_max_input_bytes: default_compaction_max_input_bytes(),
+            compaction_max_inflight_bytes: default_compaction_max_inflight_bytes(),
+            compaction_max_tasks_per_pass: default_compaction_max_tasks_per_pass(),
+            compaction_pass_budget: default_compaction_pass_budget(),
+            compaction_count_trigger: default_compaction_count_trigger(),
+            compaction_strategy: default_compaction_strategy(),
+            compaction_size_tier_threshold: default_compaction_size_tier_threshold(),
             per_query_memory_limit: default_per_query_memory_limit(),
             query_timeout: default_query_timeout(),
             parallelism: Parallelism::Auto,
@@ -1091,6 +1214,62 @@ impl ChronixConfigBuilder {
         self
     }
 
+    /// Set the maximum number of concurrently active scans (0 = unlimited).
+    #[must_use]
+    pub fn max_active_queries(mut self, max: usize) -> Self {
+        self.max_active_queries = max;
+        self
+    }
+
+    /// Set the maximum input bytes one compaction task may read (0 = unlimited).
+    #[must_use]
+    pub fn compaction_max_input_bytes(mut self, max: usize) -> Self {
+        self.compaction_max_input_bytes = max;
+        self
+    }
+
+    /// Set the maximum input bytes one compaction pass may dispatch (0 = unlimited).
+    #[must_use]
+    pub fn compaction_max_inflight_bytes(mut self, max: usize) -> Self {
+        self.compaction_max_inflight_bytes = max;
+        self
+    }
+
+    /// Set the maximum tasks one compaction pass may dispatch (0 = unlimited).
+    #[must_use]
+    pub fn compaction_max_tasks_per_pass(mut self, max: usize) -> Self {
+        self.compaction_max_tasks_per_pass = max;
+        self
+    }
+
+    /// Set the wall-clock budget for one compaction pass (zero = no cap).
+    #[must_use]
+    pub fn compaction_pass_budget(mut self, budget: Duration) -> Self {
+        self.compaction_pass_budget = budget;
+        self
+    }
+
+    /// Set the number of active segments that triggers a TWCS merge.
+    #[must_use]
+    pub fn compaction_count_trigger(mut self, count: usize) -> Self {
+        self.compaction_count_trigger = count;
+        self
+    }
+
+    /// Set the compaction strategy.
+    #[must_use]
+    pub fn compaction_strategy(mut self, strategy: CompactionStrategy) -> Self {
+        self.compaction_strategy = strategy;
+        self
+    }
+
+    /// Set the number of segments in one size tier that triggers a merge.
+    #[must_use]
+    pub fn compaction_size_tier_threshold(mut self, count: usize) -> Self {
+        self.compaction_size_tier_threshold = count;
+        self
+    }
+
     /// Set the per-query memory budget in bytes (0 = unlimited).
     #[must_use]
     pub fn per_query_memory_limit(mut self, limit: usize) -> Self {
@@ -1171,6 +1350,14 @@ impl ChronixConfigBuilder {
             maintenance_interval: self.maintenance_interval,
             max_series_cardinality: self.max_series_cardinality,
             max_query_result_bytes: self.max_query_result_bytes,
+            max_active_queries: self.max_active_queries,
+            compaction_max_input_bytes: self.compaction_max_input_bytes,
+            compaction_max_inflight_bytes: self.compaction_max_inflight_bytes,
+            compaction_max_tasks_per_pass: self.compaction_max_tasks_per_pass,
+            compaction_pass_budget: self.compaction_pass_budget,
+            compaction_count_trigger: self.compaction_count_trigger,
+            compaction_strategy: self.compaction_strategy,
+            compaction_size_tier_threshold: self.compaction_size_tier_threshold,
             per_query_memory_limit: self.per_query_memory_limit,
             query_timeout: self.query_timeout,
             parallelism: self.parallelism,
@@ -1335,7 +1522,52 @@ mod tests {
         assert_eq!(config.float_encoding, FloatEncoding::Chimp);
         assert!(!config.enable_last_value_cache);
         assert_eq!(config.compaction_concurrency, 2);
+        assert_eq!(config.compaction_count_trigger, 4);
+        assert_eq!(config.compaction_strategy, CompactionStrategy::Hybrid);
+        assert_eq!(config.compaction_size_tier_threshold, 4);
+        assert_eq!(config.compaction_max_input_bytes, 256 * 1024 * 1024);
+        assert_eq!(config.compaction_max_inflight_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(config.compaction_pass_budget, Duration::from_secs(30));
+        assert_eq!(config.max_active_queries, 0);
         assert_eq!(config.max_series_cardinality, 1_000_000);
+    }
+
+    #[test]
+    fn builder_accepts_explicit_compaction_and_query_limits() {
+        let config = ChronixConfig::builder()
+            .data_dir("./data")
+            .max_active_queries(8)
+            .compaction_max_input_bytes(128 * 1024 * 1024)
+            .compaction_max_inflight_bytes(512 * 1024 * 1024)
+            .compaction_pass_budget(Duration::from_secs(7))
+            .compaction_count_trigger(2)
+            .compaction_strategy(CompactionStrategy::SizeTiered)
+            .compaction_size_tier_threshold(2)
+            .build()
+            .unwrap();
+
+        assert_eq!(config.max_active_queries, 8);
+        assert_eq!(config.compaction_max_input_bytes, 128 * 1024 * 1024);
+        assert_eq!(config.compaction_max_inflight_bytes, 512 * 1024 * 1024);
+        assert_eq!(config.compaction_pass_budget, Duration::from_secs(7));
+        assert_eq!(config.compaction_count_trigger, 2);
+        assert_eq!(config.compaction_strategy, CompactionStrategy::SizeTiered);
+        assert_eq!(config.compaction_size_tier_threshold, 2);
+    }
+
+    #[test]
+    fn builder_refuses_out_of_range_compaction_count_trigger() {
+        for trigger in [0, 1, 33] {
+            let err = ChronixConfig::builder()
+                .data_dir("./data")
+                .compaction_count_trigger(trigger)
+                .build()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("compaction_count_trigger"),
+                "trigger {trigger} was refused for the wrong reason: {err}"
+            );
+        }
     }
 
     #[test]

@@ -240,7 +240,6 @@ fn one_pass(
     interval: Duration,
 ) -> bool {
     if !interval.is_zero() && last_pass.elapsed() >= interval {
-        *last_pass = Instant::now();
         match db.compact() {
             Ok(tasks) if tasks > 0 => debug!(tasks, "maintenance: compacted"),
             Ok(_) => {}
@@ -276,6 +275,7 @@ fn one_pass(
                 Err(e) => warn!(error = %e, "maintenance: retention failed"),
             }
         }
+        *last_pass = Instant::now();
     }
 
     // Checkpoints run on their own schedule, not the maintenance interval:

@@ -46,6 +46,16 @@ const STATISTICS_GAUGES: &[&str] = &[
     "chronix_measurement_count",
     "chronix_wal_sequence",
     "chronix_tombstone_count",
+    "chronix_leased_segments",
+    "chronix_tag_index_bytes",
+    "chronix_blooms_bytes",
+    "chronix_known_series_bytes",
+    "chronix_max_segments_per_group",
+    "chronix_frozen_memtable_bytes",
+    "chronix_active_queries",
+    "chronix_query_inflight_bytes",
+    "chronix_compaction_inflight_bytes",
+    "chronix_flush_inflight_bytes",
     "chronix_storage_disk_usage_bytes",
 ];
 

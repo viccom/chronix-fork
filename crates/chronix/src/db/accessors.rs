@@ -335,6 +335,46 @@ impl Chronix {
             ts.len()
         };
         let leased_segments = self.segment_leases.len();
+        let tag_index_bytes = self.tag_index.memory_bytes();
+        let blooms_bytes = self
+            .blooms
+            .read()
+            .values()
+            .map(chronix_engine::index::SeriesBloomFilter::memory_bytes)
+            .sum();
+        let known_series_bytes = estimated_known_series_bytes(&self.known_series);
+        let max_segments_per_group = self.catalog.read().max_segments_per_shard_measurement();
+        let frozen_memtable_bytes = self.shards.frozen_memory();
+        let active_queries = self
+            .active_queries
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let query_inflight_bytes = self
+            .query_inflight_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_inflight_bytes = self
+            .compaction_inflight_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let flush_inflight_bytes = self
+            .flush_inflight_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_pending_tasks = self
+            .compaction_pending_tasks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_deferred_tasks = self
+            .compaction_deferred_tasks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_last_duration_ms = self
+            .compaction_last_duration_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_tasks_completed_total = self
+            .compaction_tasks_completed_total
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_task_failures_total = self
+            .compaction_task_failures_total
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_running = self
+            .compaction_running
+            .load(std::sync::atomic::Ordering::Relaxed);
 
         // Emit gauge metrics so Prometheus/OTLP scrapers pick them up.
         gauge!("chronix_series_count").set(series_count as f64);
@@ -348,6 +388,18 @@ impl Chronix {
         gauge!("chronix_wal_sequence").set(wal_sequence as f64);
         gauge!("chronix_tombstone_count").set(tombstone_count as f64);
         gauge!("chronix_leased_segments").set(leased_segments as f64);
+        gauge!("chronix_tag_index_bytes").set(tag_index_bytes as f64);
+        gauge!("chronix_blooms_bytes").set(blooms_bytes as f64);
+        gauge!("chronix_known_series_bytes").set(known_series_bytes as f64);
+        gauge!("chronix_max_segments_per_group").set(max_segments_per_group as f64);
+        gauge!("chronix_frozen_memtable_bytes").set(frozen_memtable_bytes as f64);
+        gauge!("chronix_active_queries").set(active_queries as f64);
+        gauge!("chronix_query_inflight_bytes").set(query_inflight_bytes as f64);
+        gauge!("chronix_compaction_inflight_bytes").set(compaction_inflight_bytes as f64);
+        gauge!("chronix_flush_inflight_bytes").set(flush_inflight_bytes as f64);
+        gauge!("chronix_compaction_pending_tasks").set(compaction_pending_tasks as f64);
+        gauge!("chronix_compaction_deferred_tasks").set(compaction_deferred_tasks as f64);
+        gauge!("chronix_compaction_last_duration_ms").set(compaction_last_duration_ms as f64);
         gauge!("chronix_storage_disk_usage_bytes").set(self.disk_usage_bytes() as f64);
 
         DatabaseStatistics {
@@ -362,6 +414,21 @@ impl Chronix {
             wal_sequence,
             tombstone_count,
             leased_segments,
+            tag_index_bytes,
+            blooms_bytes,
+            known_series_bytes,
+            max_segments_per_group,
+            frozen_memtable_bytes,
+            active_queries,
+            query_inflight_bytes,
+            compaction_inflight_bytes,
+            flush_inflight_bytes,
+            compaction_pending_tasks,
+            compaction_deferred_tasks,
+            compaction_last_duration_ms,
+            compaction_tasks_completed_total,
+            compaction_task_failures_total,
+            compaction_running,
         }
     }
 
@@ -808,6 +875,18 @@ impl Chronix {
         self.namespace_series
             .remove_if(namespace, |_, count| *count == 0);
     }
+}
+
+/// Estimate the known-series set's heap footprint without walking every key.
+fn estimated_known_series_bytes(known_series: &dashmap::DashSet<String>) -> usize {
+    let mut sampled = 0_usize;
+    let mut chars = 0_usize;
+    for key in known_series.iter().take(256) {
+        sampled += 1;
+        chars += key.len();
+    }
+    let average_chars = chars.checked_div(sampled).unwrap_or(0);
+    known_series.len() * (std::mem::size_of::<String>() + average_chars + 8)
 }
 
 /// The number of known series per namespace, built in one pass over the set.
