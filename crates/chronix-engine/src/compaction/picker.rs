@@ -569,15 +569,24 @@ impl CompactionPicker {
                     .unwrap_or(chronix_core::SegmentId(0))
             });
             for tier_segments in qualifying {
-                let output = Self::output_file(*shard_id, measurement, &tier_segments);
-                tasks.push(CompactionTask {
-                    shard_id: *shard_id,
-                    input_segments: tier_segments.iter().map(|s| (*s).clone()).collect(),
-                    source_level,
-                    target_level,
-                    segments_dir: output_dir.to_path_buf(),
-                    output,
-                });
+                // The same decoded-byte cap TWCS applies. A tier is a size
+                // class, not a promise that the whole class fits one task:
+                // four row-heavy Tiny segments can exceed `max_input_bytes`,
+                // and emitting them whole only produces a task the executor
+                // refuses with `InputTooLarge`.
+                let mut sorted = tier_segments;
+                sorted.sort_by_key(|segment| segment.segment_id);
+                for chunk in split_by_task_footprint(&sorted, self.max_input_bytes) {
+                    let output = Self::output_file(*shard_id, measurement, &chunk);
+                    tasks.push(CompactionTask {
+                        shard_id: *shard_id,
+                        input_segments: chunk.into_iter().cloned().collect(),
+                        source_level,
+                        target_level,
+                        segments_dir: output_dir.to_path_buf(),
+                        output,
+                    });
+                }
             }
         }
     }
@@ -869,6 +878,40 @@ mod tests {
             .collect();
         assert_eq!(first, vec![1, 2], "the OLDER tier must merge first");
         assert_eq!(second, vec![3, 4], "the NEWER tier registers after it");
+    }
+
+    /// Size-tiered takes the same decoded-byte cap as TWCS. Emitting a whole
+    /// tier as one task ignores it, and the executor then rejects that task
+    /// with `InputTooLarge` — segment count stops converging instead of
+    /// converging in smaller steps.
+    #[test]
+    fn size_tiered_splits_a_tier_that_exceeds_the_task_cap() {
+        let policy = CompactionPolicy {
+            strategy: CompactionStrategy::SizeTiered,
+            size_tier_threshold: 2,
+            ..CompactionPolicy::default()
+        };
+        let picker = CompactionPicker::with_policy(policy).with_max_input_bytes(2_000_000);
+        let segments = (1..=4)
+            .map(|id| {
+                let mut entry = test_entry_sized(id, 0, "cpu", 500);
+                entry.row_count = 10_000;
+                entry
+            })
+            .collect::<Vec<_>>();
+
+        let tasks = picker.pick(&segments, std::path::Path::new("/out"));
+        let covered: usize = tasks.iter().map(|task| task.input_segments.len()).sum();
+        assert_eq!(covered, 4, "splitting must cover every input");
+        assert!(
+            tasks.len() >= 2,
+            "a tier over the decoded cap must split: {} task(s)",
+            tasks.len()
+        );
+        assert!(
+            tasks.iter().all(|task| task.input_segments.len() >= 2),
+            "a one-segment task rewrites bytes without converging"
+        );
     }
 
     #[test]

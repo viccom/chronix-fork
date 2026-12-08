@@ -28,6 +28,11 @@ use crate::compaction::picker::CompactionTask;
 /// Default compaction task timeout: 10 minutes.
 const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How many merged rows may be collected between deadline checks. The output
+/// chunk can be 65 536 rows; checking only after a whole chunk lets a stuck
+/// merge run for that many rows past the timeout.
+const DEADLINE_CHECK_ROWS: usize = 8_192;
+
 /// Compaction executor that performs merge-sort compaction.
 ///
 /// Reads all input segments, merge-sorts by `(series_key, timestamp)`,
@@ -367,7 +372,12 @@ impl CompactionExecutor {
 
         loop {
             chunk_buf.clear();
-            for _ in 0..chunk_size {
+            for offset in 0..chunk_size {
+                if offset % DEADLINE_CHECK_ROWS == 0 && Instant::now() > deadline {
+                    return Err(CompactionError::TaskTimeout(
+                        self.task_timeout.as_millis() as u64
+                    ));
+                }
                 match merge_iter.next() {
                     Some(gi) => chunk_buf.push(gi),
                     None => break,
