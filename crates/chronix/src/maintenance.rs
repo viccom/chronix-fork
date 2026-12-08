@@ -155,7 +155,7 @@ fn run_flush(
         };
         let now = Instant::now();
         let oldest_unflushed = db.shards.oldest_unflushed_age();
-        metrics::gauge!("oldest_unflushed_wal_age")
+        metrics::gauge!("chronix_oldest_unflushed_wal_age_seconds")
             .set(oldest_unflushed.map_or(0.0, |age| age.as_secs_f64()));
         let over_threshold = db.shards.total_memory() > flush_threshold;
         let aged = max_unflushed_age

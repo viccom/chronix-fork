@@ -96,7 +96,7 @@ pub struct FlushController {
     flush_lock: parking_lot::Mutex<()>,
     /// Process-monotonic milliseconds at which this controller last became
     /// non-empty. Zero when it holds nothing. Used by the age-based flush and
-    /// the `oldest_unflushed_wal_age` gauge.
+    /// the `chronix_oldest_unflushed_wal_age_seconds` gauge.
     unflushed_since_ms: AtomicU64,
 }
 
