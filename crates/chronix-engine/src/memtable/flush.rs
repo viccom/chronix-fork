@@ -20,7 +20,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -94,6 +94,10 @@ pub struct FlushController {
     /// Serialises `flush_frozen_with`: the head of the frozen queue must not
     /// change between the peek that starts a flush and the pop that ends it.
     flush_lock: parking_lot::Mutex<()>,
+    /// Process-monotonic milliseconds at which this controller last became
+    /// non-empty. Zero when it holds nothing. Used by the age-based flush and
+    /// the `oldest_unflushed_wal_age` gauge.
+    unflushed_since_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for FlushController {
@@ -130,6 +134,7 @@ impl FlushController {
             config,
             segment_counter: std::sync::atomic::AtomicU64::new(0),
             flush_lock: parking_lot::Mutex::new(()),
+            unflushed_since_ms: AtomicU64::new(0),
         }
     }
 
@@ -153,7 +158,9 @@ impl FlushController {
     /// (active + frozen) exceeds the configured maximum.
     pub fn insert(&self, point: &Point) -> Result<()> {
         self.check_capacity()?;
-        self.active.read().insert(point)
+        self.active.read().insert(point)?;
+        self.mark_unflushed();
+        Ok(())
     }
 
     /// Insert a point that is already durable in the WAL at `wal_seq`.
@@ -171,7 +178,31 @@ impl FlushController {
     /// concurrently — which the freeze/insert lock order makes impossible
     /// from this method.
     pub fn insert_with_wal_seq(&self, point: &Point, wal_seq: u64) -> Result<()> {
-        self.active.read().insert_with_wal_seq(point, wal_seq)
+        self.active.read().insert_with_wal_seq(point, wal_seq)?;
+        self.mark_unflushed();
+        Ok(())
+    }
+
+    /// Record when this controller first held unflushed data.
+    fn mark_unflushed(&self) {
+        let _ = self.unflushed_since_ms.compare_exchange(
+            0,
+            unflushed_clock_ms(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// How long the oldest unflushed point has waited, or `None` when the
+    /// controller is empty.
+    #[must_use]
+    pub fn oldest_unflushed_age(&self) -> Option<std::time::Duration> {
+        if self.is_idle() {
+            return None;
+        }
+        let since = self.unflushed_since_ms.load(Ordering::Acquire);
+        (since != 0)
+            .then(|| std::time::Duration::from_millis(unflushed_clock_ms().saturating_sub(since)))
     }
 
     /// How many memtables are frozen and waiting to be flushed.
@@ -295,6 +326,9 @@ impl FlushController {
         if frozen_mt.is_empty() {
             // An empty memtable has nothing to flush and nothing to lose.
             self.frozen.write().pop_front();
+            if self.is_idle() {
+                self.unflushed_since_ms.store(0, Ordering::Release);
+            }
             return Err(MemtableError::NoFrozenMemtable);
         }
 
@@ -352,6 +386,9 @@ impl FlushController {
                 metrics::counter!("chronix_memtable_flushes_total", "outcome" => "ok").increment(1);
                 metrics::histogram!("chronix_memtable_flush_duration_seconds")
                     .record(flush_started.elapsed().as_secs_f64());
+                if self.is_idle() {
+                    self.unflushed_since_ms.store(0, Ordering::Release);
+                }
                 Ok(results)
             }
             Err(e) => {
@@ -743,6 +780,24 @@ fn estimate_max_rows(
     let max_rows = target_segment_size_bytes / est_bytes_per_row;
     // At minimum one row-group worth.
     max_rows.max(min_rows)
+}
+
+/// Milliseconds since this process first asked for an unflushed timestamp.
+///
+/// Monotonic rather than wall-clock: an NTP step must not make a memtable
+/// look hours old (or younger than it is) and trigger or suppress a flush.
+fn unflushed_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // +1 keeps the first call from returning zero, which is the sentinel for
+    // "this controller holds nothing".
+    u64::try_from(
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+    .saturating_add(1)
 }
 
 /// Widen one optional `(min, max)` range by another.

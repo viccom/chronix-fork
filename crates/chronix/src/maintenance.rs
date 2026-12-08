@@ -30,6 +30,15 @@ use crate::error::{DbError, Result};
 /// How often the thread wakes on its own when nothing signals it.
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
+/// How long the flush thread waits before retrying a failed flush.
+///
+/// A failed flush leaves the memtable frozen and the WAL above the floor.
+/// Retrying on a fixed clock is independent of `memtable_flush_threshold`:
+/// memory can only stay over the threshold once it was already over, and a
+/// failure during a low-rate age-triggered flush must not wait for a size
+/// threshold that may never arrive.
+const FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
 /// Clears the liveness flag however the thread leaves — return or panic.
 struct AliveGuard(Arc<std::sync::atomic::AtomicBool>);
 
@@ -99,12 +108,14 @@ fn spawn_flush(db: &Chronix) -> Result<()> {
     let stop = Arc::clone(&db.stop_flush);
     let alive = Arc::clone(&db.flush_alive);
     let threshold = db.config.memtable_flush_threshold;
+    let max_unflushed_age =
+        (!db.config.maintenance_interval.is_zero()).then_some(db.config.maintenance_interval);
     alive.store(true, std::sync::atomic::Ordering::Release);
     let handle = std::thread::Builder::new()
         .name("chronix::flush".into())
         .spawn(move || {
             let _alive = FlushAliveGuard(alive);
-            run_flush(&weak, &wake, &stop, threshold);
+            run_flush(&weak, &wake, &stop, threshold, max_unflushed_age);
         })
         .map_err(|error| {
             db.flush_alive
@@ -120,7 +131,9 @@ fn run_flush(
     wake: &(parking_lot::Mutex<bool>, parking_lot::Condvar),
     stop: &std::sync::atomic::AtomicBool,
     flush_threshold: usize,
+    max_unflushed_age: Option<Duration>,
 ) {
+    let mut retry_at: Option<Instant> = None;
     loop {
         {
             let (flag, cv) = wake;
@@ -140,11 +153,26 @@ fn run_flush(
             inner: probe,
             background: true,
         };
-        if db.shards.total_memory() > flush_threshold {
+        let now = Instant::now();
+        let oldest_unflushed = db.shards.oldest_unflushed_age();
+        metrics::gauge!("oldest_unflushed_wal_age")
+            .set(oldest_unflushed.map_or(0.0, |age| age.as_secs_f64()));
+        let over_threshold = db.shards.total_memory() > flush_threshold;
+        let aged = max_unflushed_age
+            .is_some_and(|max_age| oldest_unflushed.is_some_and(|age| age >= max_age));
+        let should_attempt = retry_at.map_or(over_threshold || aged, |at| now >= at);
+        if should_attempt {
             match db.flush() {
-                Ok(results) => debug!(segments = results.len(), "flush worker: flushed"),
+                Ok(results) => {
+                    retry_at = None;
+                    debug!(segments = results.len(), "flush worker: flushed");
+                }
                 Err(crate::error::DbError::Closed) => return,
-                Err(error) => warn!(error = %error, "flush worker: flush failed"),
+                Err(error) => {
+                    metrics::counter!("chronix_flush_failures_total").increment(1);
+                    retry_at = Some(now + FLUSH_RETRY_BACKOFF);
+                    warn!(error = %error, "flush worker: flush failed; retrying after backoff");
+                }
             }
         }
     }
@@ -475,6 +503,42 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(db.execute(&plan).unwrap().num_rows(), 200);
+        db.close().unwrap();
+    }
+
+    /// Low-rate data must not wait for a size threshold it may never reach.
+    ///
+    /// The flush thread only drained a memtable once it crossed
+    /// `memtable_flush_threshold`; one point every few seconds stayed in the
+    /// WAL indefinitely (and across restarts, replayed every time). The
+    /// maintenance cadence is the upper bound on how long unflushed data may
+    /// sit in memory.
+    #[test]
+    fn a_low_rate_memtable_is_flushed_on_the_maintenance_cadence() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(1024 * 1024)
+            .maintenance_interval(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        let now_ns = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        db.insert(&test_point("cpu", "slow-device", now_ns, 1.0))
+            .unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !db.segments_of("cpu").is_empty()
+            }),
+            "a point below the size threshold must still reach a segment on the maintenance cadence"
+        );
         db.close().unwrap();
     }
 

@@ -349,6 +349,17 @@ impl ShardRouter {
             .sum()
     }
 
+    /// Age of the oldest point still held in any memtable, or `None` when
+    /// every memtable is empty.
+    #[must_use]
+    pub fn oldest_unflushed_age(&self) -> Option<Duration> {
+        self.shards
+            .read()
+            .values()
+            .filter_map(|entry| entry.controller.oldest_unflushed_age())
+            .max()
+    }
+
     /// Estimated bytes held by frozen memtables across all shards.
     #[must_use]
     pub fn frozen_memory(&self) -> usize {
