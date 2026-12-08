@@ -1,6 +1,7 @@
 //! Lifecycle methods for [`Chronix`] — flush, close, compaction, GC, retention.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use metrics::{counter, gauge, histogram};
@@ -980,6 +981,214 @@ impl super::Chronix {
         Ok(completed)
     }
 
+    /// Replay the WAL above `floor` into the memtables, flushing as it goes.
+    ///
+    /// The old path (`replay_range`) collected every record above the floor
+    /// into one `Vec` before inserting any of it, and then flushed once at
+    /// the end — so a crash with a large unflushed WAL took the process down
+    /// at open, and an OOM here is a restart loop (R2). This reads the WAL
+    /// file by file and record by record, and whenever a shard's memtable
+    /// crosses the flush threshold it writes that shard out through
+    /// `register_flushed`, exactly as the flush thread would.
+    ///
+    /// **The WAL floor is deliberately not advanced here.** A mid-replay
+    /// flush puts rows in segments without moving the floor past their WAL
+    /// records, so a crash during the replay replays them again: duplicate
+    /// work at the next open, never a lost record. The floor moves once, at
+    /// the end, from what the memtables still hold.
+    ///
+    /// # Errors
+    ///
+    /// A WAL read error, or a segment write / catalog registration error on
+    /// the mid-replay flush. The latter leaves the memtable frozen and its
+    /// records above the floor, so the open fails and the next attempt
+    /// replays them again rather than dropping them.
+    pub(super) fn replay_wal_streaming(
+        &self,
+        wal_dir: &Path,
+        floor: u64,
+        #[cfg(feature = "field-encryption")] field_encryption: &Option<
+            super::encryption::ResolvedFieldEncryption,
+        >,
+        #[cfg(not(feature = "field-encryption"))] _field_encryption: &(),
+    ) -> Result<(usize, u64, std::collections::HashSet<String>, bool)> {
+        if !wal_dir.is_dir() {
+            return Ok((0, 0, std::collections::HashSet::new(), false));
+        }
+        let files = chronix_engine::wal::list_wal_files(wal_dir)?;
+        let threshold = self.config.memtable_flush_threshold;
+        let mut replayed = 0_usize;
+        let mut skipped = 0_u64;
+        let mut series = std::collections::HashSet::new();
+        let mut flushed_during_replay = false;
+
+        let mut last_seq = 0_u64;
+        for (_, path) in &files {
+            let mut reader = chronix_engine::wal::WalReader::open(path)?;
+            loop {
+                let record = match reader.read_next() {
+                    Ok(Some(record)) => record,
+                    Ok(None) => break,
+                    Err(chronix_core::WalError::Corruption {
+                        offset,
+                        path,
+                        detail,
+                    }) => {
+                        warn!(
+                            wal_path = %path.display(),
+                            corrupt_offset = offset,
+                            detail = %detail,
+                            "WAL corruption — skipping record during replay"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if record.sequence_no <= floor {
+                    continue;
+                }
+                if record.sequence_no <= last_seq && last_seq > 0 {
+                    warn!(
+                        seq = record.sequence_no,
+                        expected_gt = last_seq,
+                        "WAL sequence monotonicity violation — skipping record during replay"
+                    );
+                    continue;
+                }
+                last_seq = record.sequence_no;
+                let payloads: Vec<Vec<u8>> =
+                    match chronix_engine::wal::decode_batch_payload(&record.payload) {
+                        Some(sub) => sub,
+                        None => vec![record.payload],
+                    };
+                #[cfg(feature = "field-encryption")]
+                let keys = field_encryption.as_ref().map(|e| e.reader.as_ref());
+                #[cfg(not(feature = "field-encryption"))]
+                let keys = None;
+                let points = super::wal_seal::open_record(&payloads, record.sequence_no, keys)?;
+                replayed += 1;
+                let mut record_skipped = false;
+                for point in points {
+                    series.insert(point.series_key().canonical_form().to_string());
+                    if let Err(e) = self.shards.insert_replay(&point, record.sequence_no) {
+                        record_skipped = true;
+                        warn!(seq = record.sequence_no, error = %e, "Skipping WAL record during replay");
+                    }
+                }
+                // Counted (R5): a skipped record is an acknowledged write
+                // that did not make it into a memtable, and it stays above
+                // the floor until the next flush.
+                if record_skipped {
+                    skipped += 1;
+                }
+                // Same gauge the flush thread uses, so "flush now" means the
+                // same thing here as it does in steady state.
+                if self.shards.total_memory() >= threshold {
+                    self.flush_replayed_shards()?;
+                    flushed_during_replay = true;
+                }
+            }
+        }
+        Ok((replayed, skipped, series, flushed_during_replay))
+    }
+
+    /// The read-only counterpart: no writes, so the whole replay stays in
+    /// memory — but still one record at a time, never as one `Vec` of the
+    /// entire WAL.
+    pub(super) fn replay_wal_in_memory(
+        &self,
+        wal_dir: &Path,
+        floor: u64,
+        #[cfg(feature = "field-encryption")] field_encryption: &Option<
+            super::encryption::ResolvedFieldEncryption,
+        >,
+        #[cfg(not(feature = "field-encryption"))] _field_encryption: &(),
+    ) -> Result<(usize, u64, std::collections::HashSet<String>, bool)> {
+        if !wal_dir.is_dir() {
+            return Ok((0, 0, std::collections::HashSet::new(), false));
+        }
+        let files = chronix_engine::wal::list_wal_files(wal_dir)?;
+        let mut replayed = 0_usize;
+        let mut skipped = 0_u64;
+        let mut series = std::collections::HashSet::new();
+        let mut last_seq = 0_u64;
+        for (_, path) in &files {
+            let mut reader = chronix_engine::wal::WalReader::open(path)?;
+            loop {
+                let record = match reader.read_next() {
+                    Ok(Some(record)) => record,
+                    Ok(None) => break,
+                    Err(chronix_core::WalError::Corruption {
+                        offset,
+                        path,
+                        detail,
+                    }) => {
+                        warn!(
+                            wal_path = %path.display(),
+                            corrupt_offset = offset,
+                            detail = %detail,
+                            "WAL corruption — skipping record during read-only replay"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if record.sequence_no <= floor {
+                    continue;
+                }
+                if record.sequence_no <= last_seq && last_seq > 0 {
+                    warn!(
+                        seq = record.sequence_no,
+                        expected_gt = last_seq,
+                        "WAL sequence monotonicity violation — skipping record during read-only replay"
+                    );
+                    continue;
+                }
+                last_seq = record.sequence_no;
+                let payloads: Vec<Vec<u8>> =
+                    match chronix_engine::wal::decode_batch_payload(&record.payload) {
+                        Some(sub) => sub,
+                        None => vec![record.payload],
+                    };
+                #[cfg(feature = "field-encryption")]
+                let keys = field_encryption.as_ref().map(|e| e.reader.as_ref());
+                #[cfg(not(feature = "field-encryption"))]
+                let keys = None;
+                let points = super::wal_seal::open_record(&payloads, record.sequence_no, keys)?;
+                replayed += 1;
+                let mut record_skipped = false;
+                for point in points {
+                    series.insert(point.series_key().canonical_form().to_string());
+                    if let Err(e) = self.shards.insert_replay(&point, record.sequence_no) {
+                        record_skipped = true;
+                        warn!(seq = record.sequence_no, error = %e, "Skipping WAL record during replay");
+                    }
+                }
+                if record_skipped {
+                    skipped += 1;
+                }
+            }
+        }
+        Ok((replayed, skipped, series, false))
+    }
+
+    /// Write out every shard that holds replayed rows, without touching the
+    /// WAL floor. See [`Self::replay_wal_streaming`].
+    pub(super) fn flush_replayed_shards(&self) -> Result<()> {
+        for shard_id in self.shards.shard_ids() {
+            match self.shards.flush_shard_with(shard_id, |results| {
+                self.register_flushed(shard_id, results)
+                    .map_err(|e| chronix_engine::memtable::MemtableError::Flush(e.to_string()))
+            }) {
+                Ok(_) => {}
+                Err(chronix_engine::memtable::MemtableError::NoFrozenMemtable)
+                | Err(chronix_engine::memtable::MemtableError::NoSuchShard(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Register and reclaim one completed compaction chunk.
     ///
     /// Catalog/index writes stay serial, but a finished chunk no longer waits
@@ -1530,7 +1739,11 @@ impl super::Chronix {
 
     /// Register freshly written segments: catalog entry, metadata cache,
     /// series sidecar, bloom and tag index.
-    fn register_flushed(&self, shard_id: ShardId, results: &[FlushResult]) -> Result<()> {
+    pub(super) fn register_flushed(
+        &self,
+        shard_id: ShardId,
+        results: &[FlushResult],
+    ) -> Result<()> {
         if results.is_empty() {
             return Ok(());
         }

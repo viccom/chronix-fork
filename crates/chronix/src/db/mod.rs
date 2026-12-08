@@ -519,7 +519,11 @@ pub struct DbInner {
     /// Rotating cursor so a bounded pass does not starve later groups.
     pub(super) compaction_task_cursor: AtomicUsize,
     /// Number of WAL records replayed by `open()`.
-    pub(super) replayed_records: usize,
+    pub(super) replayed_records: std::sync::atomic::AtomicUsize,
+    /// WAL records the replay could not insert (R5). Non-zero means an
+    /// acknowledged record was skipped: it stays in the WAL above the floor
+    /// only until the next flush, so this is the number to alert on.
+    pub(super) replay_skipped_records: std::sync::atomic::AtomicU64,
     /// Resolved per-column encryption, or `None` where nothing is declared.
     ///
     /// Resolved once at `open()` — the keys are read from the environment
@@ -827,7 +831,7 @@ impl Chronix {
         mut catalog: SegmentCatalog,
         wal: Arc<WalWriter>,
         (blooms, tag_index): (BTreeMap<u64, SeriesBloomFilter>, TagInvertedIndex),
-        mut known_series: HashSet<String>,
+        known_series: HashSet<String>,
     ) -> Result<Self> {
         let read_only = config.read_only;
         let data_dir = config.data_dir.clone();
@@ -861,6 +865,8 @@ impl Chronix {
         // first flush.
         #[cfg(feature = "field-encryption")]
         let field_encryption = encryption::resolve(&config.field_encryption)?;
+        #[cfg(not(feature = "field-encryption"))]
+        let field_encryption = ();
 
         // Set up shard router
         let flush_cfg = FlushConfig {
@@ -894,60 +900,23 @@ impl Chronix {
 
         let shards = Arc::new(ShardRouter::new(shard_cfg));
 
-        // Replay the WAL above the catalog's floor. Everything at or below
-        // it is in a segment already; replaying it would re-insert — and at
-        // the next flush re-write — data that is already on disk.
+        // The WAL above the catalog's floor is replayed *after* the handle is
+        // built (see `replay_wal_streaming`): the replay flushes as it goes,
+        // and a flush registers segments through the handle. Nothing is
+        // materialised here first — the old `replay_range` collected every
+        // record above the floor into one `Vec` before inserting any of it,
+        // which is what let a large WAL take the process down at open (R2).
         let wal_floor = catalog.wal_floor();
-        // A read-only open of a directory that was never written has no WAL
-        // directory, and creates none.
-        let wal_records = if wal_dir.is_dir() {
-            chronix_engine::wal::replay_range(&wal_dir, wal_floor, u64::MAX)?
-        } else {
-            Vec::new()
-        };
-        let replayed_count = wal_records.len();
-        let mut replay_series: HashSet<String> = HashSet::new();
-
-        // Tombstones come from the catalog, their only durable record. A delete
-        // flushes first, so every point a tombstone covers is already in a segment
-        // below the floor this replay starts after.
+        // Tombstones come from the catalog, their only durable record. A
+        // delete flushes first, so every point a tombstone covers is already
+        // in a segment below the floor this replay starts after.
         let replay_tombstones = catalog.tombstones().clone();
-        for record in wal_records {
-            // A record may contain a single WAL entry OR an atomic batch.
-            // Decode batch framing first; if absent, treat as single entry.
-            let payloads: Vec<Vec<u8>> =
-                match chronix_engine::wal::decode_batch_payload(&record.payload) {
-                    Some(sub) => sub,
-                    None => vec![record.payload],
-                };
-
-            #[cfg(feature = "field-encryption")]
-            let keys = field_encryption.as_ref().map(|e| e.reader.as_ref());
-            #[cfg(not(feature = "field-encryption"))]
-            let keys = None;
-            for point in wal_seal::open_record(&payloads, record.sequence_no, keys)? {
-                replay_series.insert(point.series_key().canonical_form().to_string());
-                if let Err(e) = shards.insert_replay(&point, record.sequence_no) {
-                    warn!(seq = record.sequence_no, error = %e, "Skipping WAL record during replay");
-                }
-            }
-        }
 
         // The segments are the schema's ground truth: a column a segment
         // carries exists whether or not the manifest remembers it. Fold every
         // active segment's column list into the registry — and persist any
         // repair — so the SQL schema can never lag the data on disk.
         Self::reconcile_schema_with_segments(&schema, &mut catalog, !read_only);
-
-        if replayed_count > 0 {
-            info!(
-                records = replayed_count,
-                series = replay_series.len(),
-                tombstones = replay_tombstones.len(),
-                "WAL replay complete"
-            );
-        }
-        known_series.extend(replay_series);
 
         // The out-of-order window is anchored where it was: at the newest
         // timestamp the database holds. Without this a clean restart left it
@@ -1084,9 +1053,14 @@ impl Chronix {
                 compaction_tasks_completed_total: AtomicU64::new(0),
                 compaction_task_failures_total: AtomicU64::new(0),
                 compaction_task_cursor: AtomicUsize::new(0),
-                replayed_records: replayed_count,
+                replayed_records: std::sync::atomic::AtomicUsize::new(0),
+                replay_skipped_records: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "field-encryption")]
-                field_encryption,
+                // The replay below still needs the declaration, and it runs
+                // after the handle is built. Cloning here happens once at
+                // open: the resolved keys are Arc-backed and the config is a
+                // small map.
+                field_encryption: field_encryption.clone(),
                 #[cfg(feature = "sql")]
                 sql_ctx: parking_lot::RwLock::new(None),
                 #[cfg(feature = "sql")]
@@ -1094,15 +1068,57 @@ impl Chronix {
             }),
         };
         // Replay bypasses the memtable cap — an acknowledged record is not
-        // something to refuse — so a WAL larger than the cap lands in memory
-        // whole. Flush it down before anything else runs.
+        // something to refuse — so the replay flushes as soon as the memtable
+        // crosses the threshold instead of landing the whole WAL in memory.
         // A read-only open keeps it all in memory instead: it writes nothing,
         // and a copied directory is small enough to have come off a device.
+        let (replayed, skipped, series, flushed_during_replay) = if read_only {
+            db.replay_wal_in_memory(&wal_dir, wal_floor, &field_encryption)?
+        } else {
+            db.replay_wal_streaming(&wal_dir, wal_floor, &field_encryption)?
+        };
+        db.replayed_records.store(replayed, Ordering::Release);
+        db.replay_skipped_records.store(skipped, Ordering::Release);
+        metrics::counter!("chronix_wal_replay_skipped_total").increment(skipped);
+        if replayed > 0 {
+            info!(
+                records = replayed,
+                series = series.len(),
+                skipped,
+                "WAL replay complete"
+            );
+        }
+        if skipped > 0 {
+            warn!(
+                skipped,
+                "WAL replay skipped records that could not be inserted; they remain above the floor until the next flush"
+            );
+        }
+        // The series set and the per-namespace counts were built before the
+        // replay ran; fold in what the replay added so a replayed series is
+        // counted once and never admitted twice.
+        if !series.is_empty() {
+            for key in &series {
+                // `DashSet::insert` is idempotent, so a series the catalog
+                // sidecars already listed is counted once.
+                if db.known_series.insert(key.clone()) {
+                    crate::db::accessors::record_series(&db.namespace_measurements, key);
+                }
+            }
+            db.recount_namespace_series();
+        }
+        // Finish the recovery flush before handing the handle out. Periodic
+        // flushes during replay already bound the resident memtables; this
+        // last pass writes the remainder and advances the WAL floor past all
+        // records that are now in the catalog. `flush_replayed_shards`
+        // deliberately skips empty shards and does not touch the floor.
         if !read_only
-            && replayed_count > 0
-            && db.shards.total_memory() > db.config.memtable_flush_threshold
+            && replayed > 0
+            && (flushed_during_replay
+                || db.shards.total_memory() > db.config.memtable_flush_threshold)
         {
-            db.flush()?;
+            db.flush_replayed_shards()?;
+            db.raise_wal_floor_to_unflushed();
         }
         db.load_detector_marks();
         if !read_only {
@@ -1395,6 +1411,20 @@ mod tests {
         let fields = BTreeMap::from([("value".to_string(), FieldValue::F64(value))]);
         let key = SeriesKey::new(measurement, tags).unwrap();
         Point::new(key, fields, ts).unwrap()
+    }
+
+    /// R5: a replay that skipped an acknowledged record must be visible to
+    /// the host, not only in a log line. The insert-failure path itself is
+    /// unreachable without a corrupted/frozen memtable, so the counter's
+    /// exposure is tested directly.
+    #[test]
+    fn replay_skipped_records_are_exposed_to_the_host() {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(test_config(tmp.path())).unwrap();
+        db.inner.replay_skipped_records.store(2, Ordering::Release);
+        assert_eq!(db.wal_replay_skipped_records(), 2);
+        db.inner.replay_skipped_records.store(0, Ordering::Release);
+        db.close().unwrap();
     }
 
     /// `flush_inflight_bytes` counts frozen memtable bytes, and

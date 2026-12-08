@@ -447,6 +447,7 @@ const HANDLE_SURFACE: &[&str] = &[
     // returns owned points and holds no lock.
     "scan_memtable",
     "wal_replayed_records",
+    "wal_replay_skipped_records",
     "wal_sequence",
 ];
 

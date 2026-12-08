@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::error::{DbError, Result};
@@ -682,7 +683,17 @@ impl Chronix {
     /// nothing to do.
     #[must_use]
     pub fn wal_replayed_records(&self) -> usize {
-        self.replayed_records
+        self.replayed_records.load(Ordering::Acquire)
+    }
+
+    /// Number of WAL records that could not be inserted during replay.
+    ///
+    /// A non-zero value means an acknowledged record was skipped. It remains
+    /// above the WAL floor until the next successful flush, but it is still a
+    /// recovery defect and should be alerted on rather than only logged.
+    #[must_use]
+    pub fn wal_replay_skipped_records(&self) -> u64 {
+        self.replay_skipped_records.load(Ordering::Acquire)
     }
 
     /// Return the current WAL sequence number.
