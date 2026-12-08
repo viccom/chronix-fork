@@ -1042,6 +1042,23 @@ impl ChronixConfigBuilder {
         self
     }
 
+    /// Set how long a group-commit waiter blocks before it promotes itself
+    /// to sync leader.
+    ///
+    /// The upstream default is 30 seconds — far longer than an embedded
+    /// gateway's query timeout. A deployment should keep this at or below the
+    /// latency it is willing to expose to a writer when the disk stalls.
+    /// Sub-second values are rounded up to one second because the underlying
+    /// configuration is in whole seconds.
+    #[must_use]
+    pub fn wal_group_sync_timeout(mut self, timeout: Duration) -> Self {
+        self.wal.group_sync_timeout_secs = timeout
+            .as_secs()
+            .saturating_add(u64::from(timeout.subsec_nanos() > 0))
+            .max(1);
+        self
+    }
+
     /// Set the memtable flush threshold in bytes.
     #[must_use]
     pub fn memtable_flush_threshold(mut self, size: usize) -> Self {
@@ -1638,11 +1655,20 @@ mod tests {
             .wal_fsync_policy(FsyncPolicy::PerWrite)
             .wal_max_file_size(16 * 1024 * 1024)
             .wal_max_unflushed(8)
+            .wal_group_sync_timeout(Duration::from_secs(3))
             .build()
             .unwrap();
         assert_eq!(config.wal.fsync_policy, FsyncPolicy::PerWrite);
         assert_eq!(config.wal.max_file_size, 16 * 1024 * 1024);
         assert_eq!(config.wal.max_unflushed_wals, 8);
+        assert_eq!(config.wal.group_sync_timeout_secs, 3);
+
+        let sub_second = ChronixConfig::builder()
+            .data_dir("./data")
+            .wal_group_sync_timeout(Duration::from_millis(10))
+            .build()
+            .unwrap();
+        assert_eq!(sub_second.wal.group_sync_timeout_secs, 1);
     }
 
     #[test]
