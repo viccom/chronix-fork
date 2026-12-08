@@ -305,6 +305,21 @@ impl CompactionTask {
         self.input_segments.iter().map(footprint_bytes_of).sum()
     }
 
+    /// Whether the splitter had room to make this task smaller.
+    ///
+    /// Mirrors [`split_by_task_footprint`]'s floor: below four inputs it emits
+    /// the group whole, because two inputs is the smallest merge that *reduces*
+    /// a group's count and a trailing singleton gets folded back into the
+    /// previous chunk. So a group of two or three sealed-shard segments that
+    /// exceeds `max_input_bytes` is the smallest legal unit there is — nobody
+    /// will ever hand the executor a smaller one.
+    ///
+    /// The executor asks this before refusing a task over the cap.
+    #[must_use]
+    pub fn is_splittable(&self) -> bool {
+        self.input_segments.len() >= SPLIT_MIN_GROUP
+    }
+
     /// The output's absolute path.
     #[must_use]
     pub fn output_path(&self) -> PathBuf {
@@ -632,7 +647,7 @@ fn split_by_task_footprint<'a>(
     group: &[&'a SegmentCatalogEntry],
     max_decoded_bytes: u64,
 ) -> Vec<Vec<&'a SegmentCatalogEntry>> {
-    if max_decoded_bytes == 0 || group.len() < 4 {
+    if max_decoded_bytes == 0 || group.len() < SPLIT_MIN_GROUP {
         // Below four segments there is no way to split and keep two inputs per
         // task, and two inputs is the minimum that makes a merge *reduce* the
         // group's segment count. Emitting the group whole is the honest failure
@@ -669,6 +684,16 @@ fn split_by_task_footprint<'a>(
     }
     chunks
 }
+
+/// The smallest group the footprint splitter is willing to cut.
+///
+/// Two inputs is the minimum merge that reduces a group's segment count, so
+/// cutting below that turns compaction into a rewrite that buys nothing. Kept
+/// as a named constant because [`CompactionTask::is_splittable`] — which the
+/// executor uses to decide whether refusing a task can ever help — has to
+/// agree with it exactly; a second literal drifting here would silently
+/// re-introduce the stall.
+const SPLIT_MIN_GROUP: usize = 4;
 
 /// Decoded footprint of one catalog entry. See [`CompactionTask::estimated_task_footprint_bytes`].
 fn footprint_bytes_of(segment: &SegmentCatalogEntry) -> u64 {

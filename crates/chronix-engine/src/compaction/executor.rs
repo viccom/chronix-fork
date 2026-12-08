@@ -249,6 +249,30 @@ impl CompactionExecutor {
                 loaded_bytes += batch.get_array_memory_size() as u64;
                 // Reject early if cumulative input exceeds budget.
                 if self.max_input_bytes > 0 && loaded_bytes > self.max_input_bytes {
+                    // Attribute the refusal. A splittable group's refusal is
+                    // transient — the next pass gets a smaller chunk. An
+                    // unsplittable group's refusal repeats forever, because no
+                    // smaller task exists to fall back to, so it is a
+                    // convergence stop and the only way to notice one is to
+                    // count it separately and say which segments are stuck.
+                    let splittable = task.is_splittable();
+                    metrics::counter!(
+                        "chronix_compaction_input_too_large_total",
+                        "splittable" => if splittable { "yes" } else { "no" }
+                    )
+                    .increment(1);
+                    if !splittable {
+                        tracing::warn!(
+                            shard = %task.shard_id,
+                            measurement = %task.input_segments[0].measurement,
+                            inputs = task.input_segments.len(),
+                            loaded_bytes,
+                            limit_bytes = self.max_input_bytes,
+                            "compaction input exceeds the cap and this group cannot be \
+                             split smaller: it stays unmerged until \
+                             compaction_max_input_bytes is raised"
+                        );
+                    }
                     return Err(CompactionError::InputTooLarge {
                         loaded_bytes,
                         limit_bytes: self.max_input_bytes,
@@ -1590,6 +1614,65 @@ mod tests {
         assert!(
             matches!(err, CompactionError::InputTooLarge { .. }),
             "expected InputTooLarge, got: {err}"
+        );
+    }
+
+    /// **A pinned trap, not an assertion of good behaviour.**
+    ///
+    /// The footprint splitter will not cut a group below four inputs, so a
+    /// sealed shard's 2–3 segment group over `compaction_max_input_bytes` is
+    /// already the smallest legal unit — and the executor refuses it. The group
+    /// then stays unmerged until the cap is raised. That is the current
+    /// contract, and it is the safe side of a real trade: loading a group
+    /// bigger than the operator's stated bound is exactly the OOM the bound
+    /// exists to prevent, and a group pinned at three segments still satisfies
+    /// the ≤8-per-group gate. What was **not** acceptable is that the stall was
+    /// invisible — a refusal a caller cannot tell apart from a transient
+    /// failure. So this test pins both halves: the cap holds, and the refusal
+    /// is attributable to an un-splittable group.
+    #[test]
+    fn an_unsplittable_group_over_the_cap_is_refused_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let pts: Vec<Point> = (0..400)
+            .map(|i| make_point(&format!("srv{}", i % 40), i as f64, 100 + i))
+            .collect();
+        let (f1, m1) = write_segment(dir.path(), "u1.csx", &pts);
+        let (f2, m2) = write_segment(dir.path(), "u2.csx", &pts[..200]);
+
+        let task = CompactionTask {
+            shard_id: ShardId(0),
+            input_segments: vec![make_entry(1, 0, f1, &m1), make_entry(2, 0, f2, &m2)],
+            source_level: crate::compaction::CompactionLevel::L0,
+            target_level: crate::compaction::CompactionLevel::L1,
+            segments_dir: dir.path().to_path_buf(),
+            output: SegmentFile::new(ShardId(0), "unsplittable.csx").unwrap(),
+        };
+        assert!(
+            !task.is_splittable(),
+            "two inputs are below the splitter's floor, so the picker cannot cut this"
+        );
+
+        // A cap far below the decoded footprint of the two segments.
+        let executor = CompactionExecutor::new(
+            false,
+            FloatEncoding::Gorilla,
+            1000,
+            CompressionCodec::Lz4,
+            3,
+        )
+        .with_max_input_bytes(1);
+        let err = executor
+            .execute(&task, &TombstoneSet::new())
+            .expect_err("the cap must hold even when no smaller task can run");
+        assert!(
+            matches!(err, CompactionError::InputTooLarge { .. }),
+            "expected InputTooLarge, got: {err}"
+        );
+        assert!(
+            !task.is_splittable(),
+            "if this ever starts reporting splittable, the refusal is no longer \
+             a permanent stall and the trade above needs re-arguing"
         );
     }
 
