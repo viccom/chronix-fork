@@ -477,31 +477,42 @@ impl Chronix {
         // scope through one function, proved by a test that drives both of
         // them.
 
-        // The memtable is bounded by its flush budget, so materialising it is
-        // safe; it is the *segment* side that is unbounded.
+        // The memtable is bounded by its flush budget, but materialising all
+        // of it is still a per-query allocation. Fifty concurrent scans of a
+        // full measurement would otherwise multiply that bound by fifty.
+        // Estimate without allocating, then charge the Vec + Arrow peak to
+        // the same per-query budget the aggregate and downsample paths use.
         // No tombstone filter here, and that is a property rather than an
         // omission: every delete flushes the memtables before it scans, so a
         // tombstone can only ever refer to data that is already in a segment.
-        let memtable_points: Vec<chronix_core::Point> =
-            if let Some(key) = self.complete_series_key(measurement, tag_filters) {
-                self.shards.scan(&key, time_range.start, time_range.end)
-            } else {
-                self.shards
-                    .scan_measurement(measurement, time_range.start, time_range.end)
-            };
-        let memtable_bytes = memtable_points
-            .iter()
-            .map(|point| {
-                std::mem::size_of::<chronix_core::Point>()
-                    + point.series_key().measurement().len()
-                    + point
-                        .series_key()
-                        .tags()
-                        .iter()
-                        .map(|(key, value)| key.len() + value.len())
-                        .sum::<usize>()
-            })
-            .sum();
+        let complete_series_key = self.complete_series_key(measurement, tag_filters);
+        let memtable_bytes = if let Some(key) = &complete_series_key {
+            self.shards
+                .estimate_scan_bytes(key, time_range.start, time_range.end)
+        } else {
+            self.shards.estimate_measurement_scan_bytes(
+                measurement,
+                time_range.start,
+                time_range.end,
+            )
+        };
+        if self.config.per_query_memory_limit > 0 {
+            let tracker = chronix_query::MemoryTracker::new(self.config.per_query_memory_limit);
+            // The point vector and its Arrow batch coexist while the batch is
+            // built, so the honest peak is twice the estimate. Rounding up
+            // here can only refuse a query that was already at the edge.
+            if let Err(error) = tracker.try_allocate(memtable_bytes.saturating_mul(2)) {
+                metrics::counter!("chronix_query_memory_rejections_total", "path" => "memtable_scan")
+                    .increment(1);
+                return Err(error.into());
+            }
+        }
+        let memtable_points: Vec<chronix_core::Point> = if let Some(key) = &complete_series_key {
+            self.shards.scan(key, time_range.start, time_range.end)
+        } else {
+            self.shards
+                .scan_measurement(measurement, time_range.start, time_range.end)
+        };
         let _memtable_inflight =
             super::InflightBytesGuard::new(&self.query_inflight_bytes, memtable_bytes);
         let memtable_batch = chronix_query::points_to_record_batch(&memtable_points)?;

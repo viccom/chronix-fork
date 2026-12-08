@@ -381,6 +381,32 @@ impl Memtable {
             .collect()
     }
 
+    /// Estimate the heap a scan of one series will allocate.
+    ///
+    /// The estimate is conservative: it counts the reconstructed `Point`,
+    /// the entry's fields, and the strings the point clones. Callers use it
+    /// to refuse a query before building a `Vec<Point>` that would exceed
+    /// their per-query budget.
+    #[must_use]
+    pub fn estimate_scan_bytes(
+        &self,
+        series_key: &SeriesKey,
+        min_ts: Timestamp,
+        max_ts: Timestamp,
+    ) -> usize {
+        let hash = series_key.hash_fnv();
+        let canonical = series_key.canonical_form();
+        let start = MemtableKey::new(hash, min_ts, Arc::from(canonical));
+        let end = MemtableKey::new(hash, max_ts, Arc::from(canonical));
+
+        self.data
+            .range(start..=end)
+            .filter(|entry| &*entry.key().series_canonical == canonical)
+            .fold(0usize, |total, entry| {
+                total.saturating_add(Self::point_estimate(entry.key(), entry.value()))
+            })
+    }
+
     /// Scan all points across all series within a time range.
     ///
     /// Returns all points sorted by `(series_key_hash, timestamp)`.
@@ -447,6 +473,50 @@ impl Memtable {
             );
         }
         results
+    }
+
+    /// Estimate the heap a scan of one measurement will allocate.
+    ///
+    /// Uses the same measurement index and timestamp bounds as
+    /// [`Self::scan_measurement`], but builds no points.
+    #[must_use]
+    pub fn estimate_measurement_scan_bytes(
+        &self,
+        measurement: &str,
+        min_ts: Timestamp,
+        max_ts: Timestamp,
+    ) -> usize {
+        let Some(hashes) = self.measurement_index.get(measurement) else {
+            return 0;
+        };
+
+        let mut total = 0usize;
+        for hash in hashes.iter().copied() {
+            let start = MemtableKey::lower_bound(hash, min_ts);
+            let end = MemtableKey::upper_bound(hash, max_ts);
+            total = self.data.range(start..=end).fold(total, |total, entry| {
+                let ts = entry.key().timestamp;
+                if ts < min_ts || ts > max_ts || &*entry.value().measurement != measurement {
+                    return total;
+                }
+                total.saturating_add(Self::point_estimate(entry.key(), entry.value()))
+            });
+        }
+        total
+    }
+
+    /// Conservative heap estimate for one entry reconstructed as a `Point`.
+    fn point_estimate(key: &MemtableKey, entry: &MemtableEntry) -> usize {
+        let tag_bytes = entry
+            .tags
+            .iter()
+            .map(|(key, value)| key.len().saturating_add(value.len()))
+            .fold(0usize, usize::saturating_add);
+        std::mem::size_of::<Point>()
+            .saturating_add(entry.estimated_size())
+            .saturating_add(entry.measurement.len())
+            .saturating_add(tag_bytes)
+            .saturating_add(key.series_canonical.len())
     }
 
     /// The canonical form of every series this memtable holds.

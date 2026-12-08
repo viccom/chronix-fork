@@ -539,6 +539,24 @@ impl FlushController {
         merge_newest_first(sources)
     }
 
+    /// Estimate the heap a scan of one series will allocate across the
+    /// active and frozen memtables.
+    #[must_use]
+    pub fn estimate_scan_bytes(
+        &self,
+        series_key: &chronix_core::SeriesKey,
+        min_ts: i64,
+        max_ts: i64,
+    ) -> usize {
+        let (active, frozen_list) = self.snapshot_memtables();
+        frozen_list.iter().fold(
+            active.estimate_scan_bytes(series_key, min_ts, max_ts),
+            |total, memtable| {
+                total.saturating_add(memtable.estimate_scan_bytes(series_key, min_ts, max_ts))
+            },
+        )
+    }
+
     /// Scan all points across both active and frozen memtables.
     ///
     /// Deduplicated by `(series, timestamp)`, newest write wins. Unordered —
@@ -574,6 +592,31 @@ impl FlushController {
             sources.push(frozen_mt.scan_measurement(measurement, min_ts, max_ts));
         }
         merge_newest_first(sources)
+    }
+
+    /// Estimate the heap a measurement scan will allocate across the active
+    /// and frozen memtables.
+    ///
+    /// Frozen rows that the merge would deduplicate are counted twice, which
+    /// makes the answer conservative rather than understated.
+    #[must_use]
+    pub fn estimate_measurement_scan_bytes(
+        &self,
+        measurement: &str,
+        min_ts: i64,
+        max_ts: i64,
+    ) -> usize {
+        let (active, frozen_list) = self.snapshot_memtables();
+        frozen_list.iter().fold(
+            active.estimate_measurement_scan_bytes(measurement, min_ts, max_ts),
+            |total, memtable| {
+                total.saturating_add(memtable.estimate_measurement_scan_bytes(
+                    measurement,
+                    min_ts,
+                    max_ts,
+                ))
+            },
+        )
     }
 
     /// Every series held by this shard's active and frozen memtables.

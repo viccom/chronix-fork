@@ -422,6 +422,26 @@ impl ShardRouter {
         all_points
     }
 
+    /// Estimate the heap a series scan will allocate across every shard.
+    #[must_use]
+    pub fn estimate_scan_bytes(
+        &self,
+        series_key: &chronix_core::SeriesKey,
+        min_ts: Timestamp,
+        max_ts: Timestamp,
+    ) -> usize {
+        let controllers: Vec<Arc<FlushController>> = self
+            .shards
+            .read()
+            .values()
+            .map(|entry| Arc::clone(&entry.controller))
+            .collect();
+
+        controllers.iter().fold(0usize, |total, controller| {
+            total.saturating_add(controller.estimate_scan_bytes(series_key, min_ts, max_ts))
+        })
+    }
+
     /// Scan all points belonging to a specific measurement across all shards.
     ///
     /// Returns points sorted by timestamp for the given measurement,
@@ -449,6 +469,30 @@ impl ShardRouter {
         // Sort by timestamp
         all_points.sort_by_key(Point::timestamp);
         all_points
+    }
+
+    /// Estimate the heap a measurement scan will allocate across every shard.
+    #[must_use]
+    pub fn estimate_measurement_scan_bytes(
+        &self,
+        measurement: &str,
+        min_ts: Timestamp,
+        max_ts: Timestamp,
+    ) -> usize {
+        let controllers: Vec<Arc<FlushController>> = self
+            .shards
+            .read()
+            .values()
+            .map(|entry| Arc::clone(&entry.controller))
+            .collect();
+
+        controllers.iter().fold(0usize, |total, controller| {
+            total.saturating_add(controller.estimate_measurement_scan_bytes(
+                measurement,
+                min_ts,
+                max_ts,
+            ))
+        })
     }
 
     /// Map a timestamp to its shard ID.

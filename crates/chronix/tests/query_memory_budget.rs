@@ -53,6 +53,14 @@ fn grouped_plan(db: &Chronix) -> QueryPlan {
         .unwrap()
 }
 
+fn scan_plan(db: &Chronix) -> QueryPlan {
+    db.query()
+        .measurement("m")
+        .range(0, i64::MAX)
+        .build()
+        .unwrap()
+}
+
 /// The headline case: a high-cardinality group-by through `execute_stream`
 /// must be refused by the budget, not allowed to consume the process.
 #[test]
@@ -71,6 +79,70 @@ fn execute_stream_enforces_the_per_query_memory_limit() {
         msg.contains("memory") || msg.contains("budget"),
         "the error must name the budget, got: {msg}"
     );
+}
+
+/// A scan must not materialise an entire measurement's memtable before the
+/// budget gets a say. The memtable is bounded by its own flush budget, but
+/// fifty concurrent scans each materialising the same measurement is still
+/// fifty times that size — `per_query_memory_limit` is what turns that into a
+/// refused query instead of an OOM.
+#[test]
+fn scan_enforces_the_per_query_memory_limit_before_materialising_the_memtable() {
+    let tmp = TempDir::new().unwrap();
+    let db = db_with_budget(&tmp, TINY_BUDGET);
+    seed(&db, 20_000);
+
+    let plan = scan_plan(&db);
+    let err = db
+        .execute_iter(&plan)
+        .err()
+        .expect("a 20 000-point memtable scan must not fit in a 16 KiB budget");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("memory") || msg.contains("budget"),
+        "the error must name the budget, got: {msg}"
+    );
+}
+
+/// `execute()` is a collecting wrapper over `execute_iter()`, and both must
+/// agree about the scan budget just as they do about the aggregate budget.
+#[test]
+fn both_query_paths_agree_that_the_scan_budget_binds() {
+    let tmp = TempDir::new().unwrap();
+    let db = db_with_budget(&tmp, TINY_BUDGET);
+    seed(&db, 20_000);
+
+    let plan = scan_plan(&db);
+    assert!(db.execute(&plan).is_err(), "execute() must refuse the scan");
+    assert!(
+        db.execute_iter(&plan).is_err(),
+        "execute_iter() must refuse the same scan"
+    );
+}
+
+/// The guard must not reject an ordinary scan, and a zero budget must remain
+/// the embedded caller's opt-out.
+#[test]
+fn small_scans_and_a_zero_budget_still_succeed() {
+    let tmp = TempDir::new().unwrap();
+    let bounded = db_with_budget(&tmp, TINY_BUDGET);
+    seed(&bounded, 8);
+    let plan = scan_plan(&bounded);
+    let batch = bounded
+        .execute(&plan)
+        .expect("eight points must fit comfortably in 16 KiB");
+    assert_eq!(batch.num_rows(), 8);
+    drop(bounded);
+
+    let tmp = TempDir::new().unwrap();
+    let unlimited = db_with_budget(&tmp, 0);
+    seed(&unlimited, 5_000);
+    let plan = scan_plan(&unlimited);
+    let batch = unlimited
+        .execute(&plan)
+        .expect("a zero budget must not impose a scan limit");
+    assert_eq!(batch.num_rows(), 5_000);
 }
 
 /// `execute()` and `execute_stream()` must agree about the budget. They are
