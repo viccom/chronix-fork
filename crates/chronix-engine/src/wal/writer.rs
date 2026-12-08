@@ -509,6 +509,13 @@ impl WalWriter {
         // Perform the actual flush + fsync under the write lock.
         let result = (|| -> Result<u64, WalError> {
             let mut inner = self.inner.lock();
+            // A poisoned writer's buffer must not be flushed at all: the whole
+            // point of the flag is that records an earlier failed sync covered
+            // may still be in that buffer, and flushing them makes durable
+            // exactly what their callers were told had failed.
+            if inner.poisoned {
+                return Err(WalError::Poisoned);
+            }
             Self::flush_or_rewind(&mut inner, &self.rewind_epoch)?;
             self.sync_locked(&mut inner)?;
             // Return the max sequence that was actually written to the buffer,
@@ -543,6 +550,9 @@ impl WalWriter {
     /// poisoned.
     pub fn sync(&self) -> Result<(), WalError> {
         let mut inner = self.inner.lock();
+        if inner.poisoned {
+            return Err(WalError::Poisoned);
+        }
         Self::flush_or_rewind(&mut inner, &self.rewind_epoch)?;
         self.sync_locked(&mut inner)
     }
@@ -556,6 +566,14 @@ impl WalWriter {
     /// thread) would make them durable after the caller was told they were
     /// not. Refusing further writes is the only honest state.
     fn sync_locked(&self, inner: &mut WalWriterInner) -> Result<(), WalError> {
+        // Every path that can report durability goes through here — the
+        // inline `PerWrite` syncs, a group-commit leader, `rotate`, the
+        // periodic thread and `sync` itself. Checking the flag here rather
+        // than at each caller is what keeps a later success from silently
+        // re-acknowledging records an earlier failed sync may have lost.
+        if inner.poisoned {
+            return Err(WalError::Poisoned);
+        }
         let started = std::time::Instant::now();
         if let Err(e) = inner.writer.get_ref().sync_data() {
             inner.poisoned = true;
@@ -808,6 +826,12 @@ impl WalWriter {
     pub fn close(mut self) -> Result<(), WalError> {
         // Phase 1: stop background threads so no further syncs can race.
         self.shutdown_periodic_sync();
+        // A poisoned writer's contents are unknown; syncing it can succeed and
+        // would then report durability for records the failed sync may have
+        // discarded. Refuse, and let the caller treat the close as failed.
+        if self.inner.lock().poisoned {
+            return Err(WalError::Poisoned);
+        }
         // Phase 2: flush + sync without locking (get_mut requires &mut self,
         // which we have since close() took ownership).
         let inner = self.inner.get_mut();
@@ -1810,6 +1834,36 @@ mod tests {
 
         let err = writer.append_batch(&[b"a" as &[u8]]).unwrap_err();
         assert!(matches!(err, WalError::Poisoned));
+    }
+
+    /// Poison must close *every* path that can report success, not just append.
+    ///
+    /// A failed `fsync` means the file's contents are unknown: the kernel may
+    /// have dropped the dirty pages, and a *later* sync can succeed over data
+    /// that is gone. `append`/`append_batch` refused after poisoning, but
+    /// `sync()` — and with it a group-commit leader, the periodic thread and
+    /// `close()` — did not, so a caller told its record had failed could see a
+    /// subsequent sync return `Ok` for it.
+    #[test]
+    fn poisoned_writer_rejects_sync_and_close() {
+        let dir = TempDir::new().unwrap();
+        let writer = WalWriter::open(dir.path(), small_config()).unwrap();
+        writer.append(b"hello").unwrap();
+        writer.inner.lock().poisoned = true;
+
+        assert!(
+            matches!(writer.sync(), Err(WalError::Poisoned)),
+            "sync must not report success over an unknown file"
+        );
+        assert!(
+            matches!(writer.rotate(), Err(WalError::Poisoned)),
+            "rotation syncs the old file, so it must refuse too"
+        );
+        let err = writer.close().unwrap_err();
+        assert!(
+            matches!(err, WalError::Poisoned),
+            "a close over a poisoned WAL must surface as a failure, got {err:?}"
+        );
     }
 
     #[test]
