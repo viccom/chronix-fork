@@ -28,6 +28,77 @@ use chronix_streaming::cdc::CdcEvent;
 
 use crate::error::{DbError, InsertResult, Result};
 
+/// A batch's claim on the cardinality budget, released unless committed.
+///
+/// Admission runs before the schema check and before the WAL append, and a
+/// batch can still be refused after it has taken its slots — a field whose
+/// type conflicts with the column is the ordinary case, and a device that
+/// retries such a write every cycle would otherwise ratchet the counter
+/// upward until the database refused every *new* series while holding no
+/// data for the ones it had charged. Dropping an uncommitted reservation
+/// returns exactly what this batch added, and nothing else.
+pub(super) struct SeriesReservation<'a> {
+    db: &'a super::Chronix,
+    /// The series this batch added to `known_series`.
+    reserved: Vec<String>,
+    /// `(measurement, namespace)` pairs this batch newly added to the
+    /// namespace index. Only a pair this batch introduced may be removed, so
+    /// a measurement another namespace holder already knew about survives.
+    new_measurements: Vec<(String, String)>,
+    committed: bool,
+}
+
+impl SeriesReservation<'_> {
+    /// A reservation that claimed nothing — the steady-state batch.
+    fn empty(db: &super::Chronix) -> SeriesReservation<'_> {
+        SeriesReservation {
+            db,
+            reserved: Vec::new(),
+            new_measurements: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Keep the claim. The write path calls this the moment the WAL has
+    /// taken the record: the points are then acknowledged, and whatever
+    /// fails afterwards still has to leave them counted.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SeriesReservation<'_> {
+    fn drop(&mut self) {
+        if self.committed || self.reserved.is_empty() {
+            return;
+        }
+        // The same lock admission is taken under, so no concurrent batch can
+        // be counted against a half-rolled-back set.
+        let _admission = self.db.admission.lock();
+        for canonical in &self.reserved {
+            self.db.known_series.remove(canonical.as_str());
+            if let Some((_, namespace)) = crate::db::accessors::split_canonical(canonical) {
+                if let Some(mut count) = self.db.namespace_series.get_mut(namespace) {
+                    *count = count.saturating_sub(1);
+                }
+                self.db
+                    .namespace_series
+                    .remove_if(namespace, |_, count| *count == 0);
+            }
+        }
+        for (measurement, namespace) in &self.new_measurements {
+            if let Some(set) = self.db.namespace_measurements.get(namespace) {
+                set.remove(measurement.as_str());
+            }
+            self.db
+                .namespace_measurements
+                .remove_if(namespace, |_, set| set.is_empty());
+        }
+        metrics::counter!("chronix_cardinality_reservation_rolled_back_total")
+            .increment(self.reserved.len() as u64);
+    }
+}
+
 impl super::Chronix {
     /// Insert a single data point.
     ///
@@ -230,7 +301,10 @@ impl super::Chronix {
                 rejected,
             });
         }
-        self.check_cardinality(&admitted)?;
+        // Reserved here, committed when the WAL takes the record: everything
+        // between this call and that append can still refuse the batch, and a
+        // refused batch must not keep the slots it claimed.
+        let mut series_reservation = self.check_cardinality(&admitted)?;
 
         // ── 2. Schema: all of the batch or none of it, persisted first ──
         let actions = match self.schema.register_batch(&admitted) {
@@ -292,6 +366,12 @@ impl super::Chronix {
         // the record at the next crash.
         let _in_flight = self.write_epoch.read();
         let wal_seq = self.wal.append_batch(&refs)?;
+        // The acknowledgement happened. From here the points are durable and
+        // will be replayed if the process dies before the memtable insert, so
+        // the series are real and the reservation commits — an insert failure
+        // after this point must *not* release them, or the next flush's floor
+        // could pass records that are no longer counted.
+        series_reservation.commit();
 
         // ── 4. Memtable: what the WAL holds is inserted ───────────────
         #[cfg(feature = "streaming")]
@@ -477,10 +557,18 @@ impl super::Chronix {
     /// the containment check and returns, taking no lock. Otherwise the
     /// admission lock is held from recomputing the new set to inserting it:
     /// without it two batches could each see room and both insert.
-    fn check_cardinality(&self, points: &[&Point]) -> Result<()> {
+    ///
+    /// The registration is a **reservation**: the returned guard releases
+    /// what this batch claimed unless it commits it with
+    /// [`SeriesReservation::commit`], which the write path does the moment the
+    /// WAL takes the record. Admission runs before the schema check and
+    /// before the WAL, so a batch can be refused after it has consumed slots,
+    /// and the series it claimed hold no data — the budget would ratchet
+    /// upward on every retry of a rejected write.
+    fn check_cardinality(&self, points: &[&Point]) -> Result<SeriesReservation<'_>> {
         let is_new = |p: &&&Point| !self.known_series.contains(p.series_key().canonical_form());
         if !points.iter().any(|p| is_new(&p)) {
-            return Ok(());
+            return Ok(SeriesReservation::empty(self));
         }
         let _admission = self.admission.lock();
 
@@ -491,7 +579,7 @@ impl super::Chronix {
             .map(|p| p.series_key().canonical_form())
             .collect();
         if new_canonicals.is_empty() {
-            return Ok(());
+            return Ok(SeriesReservation::empty(self));
         }
 
         // ── Namespace limits first: the refusal a writer can act on ──
@@ -560,21 +648,49 @@ impl super::Chronix {
             return Err(DbError::CardinalityExceeded { current, limit });
         }
         Self::cardinality_early_warning(new_total, limit);
+        let mut reserved = Vec::with_capacity(new_canonicals.len());
+        let mut new_measurements = Vec::new();
         for canonical in new_canonicals {
+            // Insert first and charge only what this call actually added. The
+            // namespace count must stay "the number of known_series entries
+            // carrying this namespace", and a series a concurrent pass already
+            // owns was charged by that pass, not by us.
+            if !self.known_series.insert(canonical.to_string()) {
+                continue;
+            }
             // The namespace indexes are derived from the same set, so they are
             // maintained at the one point a series becomes known rather than
             // recomputed — otherwise the SQL planner's per-reference lookup
             // would be a scan of every series.
+            let measurement_is_new = match crate::db::accessors::split_canonical(canonical) {
+                Some((measurement, namespace)) => {
+                    let known = self
+                        .namespace_measurements
+                        .get(namespace)
+                        .is_some_and(|set| set.contains(measurement));
+                    *self
+                        .namespace_series
+                        .entry(namespace.to_string())
+                        .or_insert(0) += 1;
+                    !known
+                }
+                None => false,
+            };
             crate::db::accessors::record_series(&self.namespace_measurements, canonical);
-            if let Some((_, namespace)) = crate::db::accessors::split_canonical(canonical) {
-                *self
-                    .namespace_series
-                    .entry(namespace.to_string())
-                    .or_insert(0) += 1;
+            if measurement_is_new
+                && let Some((measurement, namespace)) =
+                    crate::db::accessors::split_canonical(canonical)
+            {
+                new_measurements.push((measurement.to_string(), namespace.to_string()));
             }
-            self.known_series.insert(canonical.to_string());
+            reserved.push(canonical.to_string());
         }
-        Ok(())
+        Ok(SeriesReservation {
+            db: self,
+            reserved,
+            new_measurements,
+            committed: false,
+        })
     }
 
     /// Mark the rollup buckets covering these points as needing

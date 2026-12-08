@@ -155,3 +155,63 @@ fn series_count_is_exact() {
     }
     assert_eq!(db.statistics().series_count, 1_000);
 }
+
+/// A batch that never reached the WAL must not consume a series slot.
+///
+/// Admission registers a batch's new series *before* the schema is checked
+/// and before the WAL append, and nothing undid that registration when a
+/// later step refused the batch. A type conflict is the ordinary way to
+/// reach this: a device that changes a field's type, retried, fails the
+/// same way every time, and each attempt leaves another phantom series
+/// behind. The budget then drains toward the limit while the database holds
+/// no data for those series — a restart-only write outage on exactly the
+/// workload (`cardinality_accounting`'s own premise) that recycles series.
+#[test]
+fn a_refused_batch_returns_its_series_to_the_budget() {
+    let tmp = TempDir::new().unwrap();
+    let db = db_with_limit(&tmp, 4);
+
+    // One live series, and the column whose type the next batches conflict
+    // with: `v` is a float from here on.
+    db.insert(&point("m1", "h0", 1_000)).unwrap();
+    assert_eq!(db.statistics().series_count, 1);
+
+    for i in 1..=6 {
+        let key = SeriesKey::new("m1", tags! { "host" => format!("h{i}") }).unwrap();
+        let conflicting = Point::new(key, fields! { "v" => 1_i64 }, 1_000 + i).unwrap();
+        assert!(
+            db.insert(&conflicting).is_err(),
+            "an i64 into the float column `v` must refuse the batch"
+        );
+    }
+
+    assert_eq!(
+        db.statistics().series_count,
+        1,
+        "six refused batches must not have consumed six slots"
+    );
+
+    // The budget is still whole: 1 live + 3 new fills the limit of 4 exactly,
+    // and the next new series is refused for the reason that *should* refuse
+    // it — not because phantom series quietly ate the slots.
+    for i in 1..=3 {
+        db.insert(&point("m1", &format!("ok{i}"), 2_000 + i))
+            .unwrap();
+    }
+    assert_eq!(db.statistics().series_count, 4, "1 live + 3 new");
+    let err = db
+        .insert(&point("m1", "ok4", 2_010))
+        .expect_err("the fifth series must exceed the limit of 4");
+    assert!(
+        matches!(
+            err,
+            DbError::CardinalityExceeded {
+                current: 4,
+                limit: 4
+            }
+        ),
+        "the refusal must name the real usage, got {err:?}"
+    );
+    assert_eq!(db.statistics().series_count, 4, "a refusal adds nothing");
+    db.close().unwrap();
+}
