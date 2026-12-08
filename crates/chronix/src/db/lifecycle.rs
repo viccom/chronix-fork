@@ -115,6 +115,31 @@ impl super::Chronix {
         }
     }
 
+    /// Record how far a replay has durably reached without truncating the
+    /// WAL file the replay is still reading.
+    ///
+    /// A mid-replay flush registers its segments and fsyncs their catalog
+    /// entries. From that point those records no longer need replaying, so a
+    /// crash during the rest of the replay must not rewrite the same segment
+    /// files. The floor is capped at `replayed_through` and at the oldest
+    /// record still in a memtable; file deletion stays with the open/close
+    /// truncation path because a reader may still hold the active WAL open.
+    pub(super) fn advance_replay_wal_floor(&self, replayed_through: u64) {
+        if replayed_through == 0 {
+            return;
+        }
+        let floor = match self.shards.min_unflushed_wal_seq() {
+            Some(oldest) => oldest.saturating_sub(1).min(replayed_through),
+            None => replayed_through,
+        };
+        if floor == 0 {
+            return;
+        }
+        if let Err(e) = self.catalog.write().set_wal_floor(floor) {
+            warn!(error = %e, floor, "Failed to record the replay WAL floor in the catalog");
+        }
+    }
+
     /// Close the database, flushing all pending data.
     ///
     /// After closing, all subsequent operations will return
@@ -991,11 +1016,13 @@ impl super::Chronix {
     /// crosses the flush threshold it writes that shard out through
     /// `register_flushed`, exactly as the flush thread would.
     ///
-    /// **The WAL floor is deliberately not advanced here.** A mid-replay
-    /// flush puts rows in segments without moving the floor past their WAL
-    /// records, so a crash during the replay replays them again: duplicate
-    /// work at the next open, never a lost record. The floor moves once, at
-    /// the end, from what the memtables still hold.
+    /// **The WAL floor advances after every successful mid-replay flush.**
+    /// The segments and their catalog entries are durable before the floor
+    /// moves, so advancing it cannot lose a record; it only stops the next
+    /// crash from replaying and rewriting the same segments. The floor is
+    /// capped at the last record read and at the oldest record still in a
+    /// memtable. WAL file truncation stays at open/close, after this reader
+    /// is done with the files.
     ///
     /// # Errors
     ///
@@ -1021,6 +1048,7 @@ impl super::Chronix {
         let mut skipped = 0_u64;
         let mut series = std::collections::HashSet::new();
         let mut flushed_during_replay = false;
+        let mut floor_eligible = true;
 
         let mut last_seq = 0_u64;
         for (_, path) in &files {
@@ -1034,6 +1062,7 @@ impl super::Chronix {
                         path,
                         detail,
                     }) => {
+                        floor_eligible = false;
                         warn!(
                             wal_path = %path.display(),
                             corrupt_offset = offset,
@@ -1048,6 +1077,7 @@ impl super::Chronix {
                     continue;
                 }
                 if record.sequence_no <= last_seq && last_seq > 0 {
+                    floor_eligible = false;
                     warn!(
                         seq = record.sequence_no,
                         expected_gt = last_seq,
@@ -1079,6 +1109,7 @@ impl super::Chronix {
                 // that did not make it into a memtable, and it stays above
                 // the floor until the next flush.
                 if record_skipped {
+                    floor_eligible = false;
                     skipped += 1;
                 }
                 // Same gauge the flush thread uses, so "flush now" means the
@@ -1086,6 +1117,9 @@ impl super::Chronix {
                 if self.shards.total_memory() >= threshold {
                     self.flush_replayed_shards()?;
                     flushed_during_replay = true;
+                    if floor_eligible {
+                        self.advance_replay_wal_floor(last_seq);
+                    }
                 }
             }
         }

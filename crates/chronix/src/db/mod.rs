@@ -1427,6 +1427,68 @@ mod tests {
         db.close().unwrap();
     }
 
+    /// A flush during WAL replay registers its segments durably. The floor
+    /// must advance with that registration, or a crash during the rest of the
+    /// replay makes the next open write the same segments again.
+    ///
+    /// The test appends records directly to the WAL so the memtables start
+    /// empty, then drives the streaming replay by hand. Each record is larger
+    /// than the flush threshold, so every one crosses a mid-replay flush.
+    #[test]
+    fn replay_flush_advances_the_floor_to_what_it_persisted() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(256 * 1024)
+            .max_memtable_memory(64 * 1024 * 1024)
+            .maintenance_interval(std::time::Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+
+        let mut last_seq = 0;
+        for batch in 0..3i64 {
+            let payloads: Vec<Vec<u8>> = (0..5_000i64)
+                .map(|i| {
+                    let ts = (batch * 5_000 + i) * 1_000;
+                    chronix_core::wal_encode_write_point(&test_point("m", "a", ts, i as f64))
+                        .unwrap()
+                })
+                .collect();
+            let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+            last_seq = db.wal.append_batch(&refs).unwrap();
+        }
+
+        let wal_dir = wal_dir_of(tmp.path());
+        #[cfg(feature = "field-encryption")]
+        let replay = db.replay_wal_streaming(&wal_dir, 0, &None);
+        #[cfg(not(feature = "field-encryption"))]
+        let replay = db.replay_wal_streaming(&wal_dir, 0, &());
+        let (replayed, skipped, _, flushed_during_replay) = replay.unwrap();
+
+        assert_eq!(replayed, 3, "all three records must be replayed");
+        assert_eq!(skipped, 0, "the test records are valid");
+        assert!(flushed_during_replay, "each record exceeds the threshold");
+        assert_eq!(
+            db.catalog.read().wal_floor(),
+            last_seq,
+            "the floor must cover the segments the mid-replay flush registered"
+        );
+        let rows: u64 = db.segments_of("m").iter().map(|segment| segment.rows).sum();
+        assert_eq!(rows, 15_000, "the flush lost rows");
+
+        // The WAL file itself must remain: replay does not delete a file a
+        // reader may still be holding open. Truncation happens at open/close.
+        assert!(
+            chronix_engine::wal::list_wal_files(&wal_dir)
+                .unwrap()
+                .iter()
+                .any(|(_, path)| path.exists()),
+            "a mid-replay floor advance must not delete the active WAL file"
+        );
+        db.close().unwrap();
+    }
+
     /// `flush_inflight_bytes` counts frozen memtable bytes, and
     /// `memtable_memory_bytes` is already "active + frozen", so the flush
     /// handle must not appear in `transient_memory_bytes()`: summing resident
