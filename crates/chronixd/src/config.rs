@@ -389,8 +389,21 @@ pub struct DatabaseConfig {
     /// How often the maintenance thread compacts, materialises rollups,
     /// collects garbage and enforces retention. Unset uses the engine
     /// default; `0` disables the periodic passes.
+    ///
+    /// This is polling cadence only. It does not flush a low-rate memtable;
+    /// `max_unflushed_age_secs` does.
     #[serde(default)]
     pub maintenance_interval_secs: Option<u64>,
+
+    /// Maximum age of unflushed data before the flush thread drains the
+    /// memtable. Unset uses the engine default (`None` — no age trigger, so a
+    /// low-rate memtable waits for its size threshold); `0` disables it.
+    ///
+    /// Independent of `maintenance_interval_secs`. Under write backpressure the
+    /// flush yields until ten times this age, so the real worst-case residence
+    /// is `10 ×` the configured value.
+    #[serde(default)]
+    pub max_unflushed_age_secs: Option<u64>,
 
     /// Past shards that still accept live, out-of-order writes. Anything
     /// older needs `?backfill=true`.
@@ -1078,6 +1091,7 @@ impl Default for DatabaseConfig {
             // `None` is "leave the engine's default", so the default lives
             // in exactly one place.
             maintenance_interval_secs: None,
+            max_unflushed_age_secs: None,
             ooo_shard_tolerance: None,
             future_write_tolerance_secs: None,
             cdc_capacity: None,
@@ -1484,6 +1498,13 @@ impl ServerConfig {
         }
         if let Some(secs) = self.database.maintenance_interval_secs {
             builder = builder.maintenance_interval(Duration::from_secs(secs));
+        }
+        match self.database.max_unflushed_age_secs {
+            // `0` is "off"; unset is "engine default". They differ exactly
+            // when the engine default is `Some`, which it may become.
+            Some(0) => builder = builder.max_unflushed_age(None),
+            Some(secs) => builder = builder.max_unflushed_age(Some(Duration::from_secs(secs))),
+            None => {}
         }
         if let Some(tolerance) = self.database.ooo_shard_tolerance {
             builder = builder.ooo_shard_tolerance(tolerance);

@@ -378,6 +378,13 @@ fn sampling_parses_in_the_documented_form() {
 /// `maintenance_interval` (30 s)" in operations and getting-started — so an
 /// operator was told the name of a knob and had no way to turn it.
 ///
+/// `max_unflushed_age_secs` is here for a second reason. The engine default is
+/// `None` — no age trigger at all — so a server that cannot set it has no
+/// low-rate flush whatsoever: a point every few seconds stays in the WAL until
+/// the memtable crosses its size threshold. Before the flush age was split out
+/// of `maintenance_interval` that cadence flushed it; after the split, leaving
+/// the key out of the server config would silently have removed the flush.
+///
 /// The values are checked through the **real loader**, and each is
 /// deliberately different from the engine default, so a key that parses and
 /// is then dropped on the floor fails here rather than looking configured.
@@ -392,6 +399,7 @@ fn the_engine_settings_a_server_operator_needs_are_settable() {
         cdc_capacity = 1024
         wal_max_unflushed = 3
         soft_delete_ttl_secs = 86400
+        max_unflushed_age_secs = 45
         lvc_measurements = ["power", "energy"]
     "#;
     let server: ServerConfig = toml::from_str(toml).expect("the documented form must load");
@@ -413,6 +421,11 @@ fn the_engine_settings_a_server_operator_needs_are_settable() {
     assert_eq!(
         engine.soft_delete_ttl,
         Some(std::time::Duration::from_secs(86_400))
+    );
+    assert_eq!(
+        engine.max_unflushed_age,
+        Some(std::time::Duration::from_secs(45)),
+        "the server's low-rate flush deadline must reach the engine"
     );
     let lvc = engine
         .lvc_measurements
@@ -456,7 +469,27 @@ fn an_unset_engine_setting_keeps_the_engine_default() {
         default.wal.max_unflushed_wals
     );
     assert_eq!(engine.soft_delete_ttl, default.soft_delete_ttl);
+    assert_eq!(engine.max_unflushed_age, default.max_unflushed_age);
     assert_eq!(engine.lvc_measurements, default.lvc_measurements);
+}
+
+/// `0` is the documented way to switch the age trigger off, and it must not be
+/// confused with "unset", which keeps the engine default.
+#[test]
+fn a_zero_max_unflushed_age_disables_the_age_trigger() {
+    let server: ServerConfig = toml::from_str(
+        r#"
+        [database]
+        data_dir = "/tmp/chronix-test"
+        max_unflushed_age_secs = 0
+        "#,
+    )
+    .expect("parses");
+    let engine = server.to_chronix_config().expect("builds");
+    assert_eq!(
+        engine.max_unflushed_age, None,
+        "an explicit zero must disable the trigger rather than fall back to the default"
+    );
 }
 
 /// A setting the prose tells an operator to set must be a setting that loads.

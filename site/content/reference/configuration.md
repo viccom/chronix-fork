@@ -76,6 +76,7 @@ let config = ChronixConfig::builder()
 |--------|------|---------|-------------|
 | `compaction_concurrency` | `usize` | 2 | Max concurrent compaction workers |
 | `maintenance_interval` | `Duration` | 30 s (60 s in the small preset) | How often the built-in maintenance thread compacts, materialises rollups, collects garbage and enforces retention; `0` disables the periodic passes (flush-on-demand stays) |
+| `max_unflushed_age` | `Duration` | `None` — no age trigger | Maximum age of unflushed data before the flush thread drains the memtable. Independent of `maintenance_interval`, which is polling cadence only. With it unset a low-rate memtable waits for `memtable_flush_threshold` or an explicit `flush()`. Under write backpressure the age flush yields until ten times this age |
 
 ### Analytics
 
@@ -120,6 +121,7 @@ float_encoding = "chimp"
 retention_secs = 2592000
 segment_cache_size = 536870912
 maintenance_interval_secs = 30
+max_unflushed_age_secs = 60
 ooo_shard_tolerance = 2
 future_write_tolerance_secs = 3600
 soft_delete_ttl_secs = 86400
@@ -135,6 +137,7 @@ second default is written here.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `maintenance_interval_secs` | `u64` | engine default (30 s) | How often the maintenance thread compacts, materialises rollups, collects garbage and enforces retention. `0` disables the periodic passes; flush-on-demand stays. On flash-backed storage a longer interval is fewer writes |
+| `max_unflushed_age_secs` | `u64` | engine default (no age trigger) | Maximum age of unflushed data before the flush thread drains the memtable; `0` disables it. Independent of `maintenance_interval_secs`, which is polling cadence only. **Unset, a low-rate series waits for `memtable_flush_threshold`** — set it on any deployment whose series do not fill the memtable on their own. Under write backpressure the age flush yields until ten times this age, so the real worst-case residence is `10 ×` the configured value |
 | `ooo_shard_tolerance` | `u32` | engine default (2) | Past shards that still accept live out-of-order writes. Anything older needs `?backfill=true` |
 | `future_write_tolerance_secs` | `u64` | engine default (1 h) | How far ahead of the wall clock a timestamp may be, on every write path including backfill |
 | `cdc_capacity` | `usize` | engine default (65 536) | Change events buffered for a slow subscriber. The ring is allocated on the first subscription, so a deployment that never reads the change stream pays nothing |

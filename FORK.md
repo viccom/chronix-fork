@@ -167,6 +167,35 @@ Full rationale and evidence: `rs-iot/docs/designs/
 | `cargo check` Linux / `cargo xwin` Windows-msvc (workspace default members) / apple-darwin (POC linking this fork) | all exit 0 — **measured before items 8–11; not re-run since** |
 | platform gating after items 8–11 (code review, 2026-12-07) | the new code adds **no** new `cfg` gates: `trim_allocator` is `#[cfg(target_os = "linux")]` with an empty non-Linux definition, `with_deferred_sync(cfg!(...))` and `if cfg!(target_os = "linux")` are *expressions* that compile on every target, and DEV-9's unit conversions are platform-independent |
 
+### Batch A/B (2026-12-09, `480ee52` + `170021b`)
+
+12. **Flush age decoupled from the maintenance cadence** — `chronix-core/src/config.rs`,
+    `chronix/src/maintenance.rs`. New `ChronixConfig::max_unflushed_age: Option<Duration>`.
+    Before this, `spawn_flush` derived the age trigger from `maintenance_interval`, so a
+    short polling interval (`5 s` in the rs-iot soak) was also a 5 s flush deadline and
+    produced a small-flush storm (~20 MiB per flush; 18,667 Tiny segments after 10 h).
+    `maintenance_interval` is now polling only. **Behaviour change for callers that do not
+    set the new key**: the default is `None`, i.e. no age trigger, where previously the
+    maintenance cadence flushed a low-rate memtable. rs-iot sets `60 s` explicitly;
+    `chronixd` exposes `max_unflushed_age_secs` (`0` = off) so a server deployment is not
+    left without a low-rate flush.
+13. **Aged flush yields to write backpressure** — `chronix/src/maintenance.rs`. While the
+    largest `(shard, measurement)` group is above `4 × count_trigger`, an age-triggered
+    flush is skipped (a full memtable still flushes unconditionally). Hard cap: at
+    `10 × max_unflushed_age` it flushes regardless, so a backlog cannot keep data in the
+    WAL forever. **Worst-case residence is therefore `10 ×` the configured age** (rs-iot
+    default `60 s` ⇒ `600 s`). `DatabaseStatistics.compaction_backpressure_active` and the
+    `chronix_compaction_backpressure_active` gauge expose the state.
+    Tests: `maintenance_cadence_does_not_age_flush_a_low_rate_memtable`,
+    `a_low_rate_memtable_is_flushed_on_the_age_trigger`,
+    `aged_flush_yields_to_backpressure_until_the_age_cap`, `over_threshold_flush_ignores_backpressure`,
+    `statistics_report_backpressure_when_a_group_exceeds_the_heavy_threshold`.
+
+Known coupling, not a bug: `shard_duration` also sets the absolute out-of-order window
+(`ooo_shard_tolerance` is counted in shards). rs-iot's default shard grew from 1 h to
+`retention/60` (12 h at 30 d), which widens the window from ±2 h to ±24 h; an explicit
+short shard narrows it just as fast (`60 s` ⇒ ±2 min).
+
 ## Read records/s target (derived from mainstream reference)
 
 The user set the read bar as "up to 50 concurrent readers, and a returned-records
