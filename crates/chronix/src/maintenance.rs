@@ -158,8 +158,23 @@ fn run_flush(
         metrics::gauge!("chronix_oldest_unflushed_wal_age_seconds")
             .set(oldest_unflushed.map_or(0.0, |age| age.as_secs_f64()));
         let over_threshold = db.shards.total_memory() > flush_threshold;
-        let aged = max_unflushed_age
+        let max_group = db
+            .catalog
+            .read()
+            .max_segments_per_shard_measurement_for_backpressure();
+        let backpressure_active = db.compaction_picker.backpressure_delay_ms(max_group) > 0;
+        let aged_due = max_unflushed_age
             .is_some_and(|max_age| oldest_unflushed.is_some_and(|age| age >= max_age));
+        let aged_cap_exceeded = max_unflushed_age.is_some_and(|max_age| {
+            oldest_unflushed.is_some_and(|age| age >= max_age.saturating_mul(10))
+        });
+        let aged = aged_due && (!backpressure_active || aged_cap_exceeded);
+        if aged_due && !aged {
+            debug!(
+                max_group,
+                "flush worker: aged flush deferred by write backpressure"
+            );
+        }
         let should_attempt = retry_at.map_or(over_threshold || aged, |at| now >= at);
         if should_attempt {
             match db.flush() {
@@ -355,6 +370,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         cond()
+    }
+
+    fn build_segment_pile(path: &std::path::Path, segments: usize) {
+        let config = ChronixConfig::builder()
+            .data_dir(path)
+            .memtable_flush_threshold(64 * 1024 * 1024)
+            .max_memtable_memory(64 * 1024 * 1024)
+            .maintenance_interval(Duration::ZERO)
+            .compaction_count_trigger(2)
+            .max_unflushed_age(None)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        for i in 0..segments {
+            db.insert(&test_point(
+                "cpu",
+                "srv-1",
+                1_700_000_000_000_000_000 + i as i64 * 1_000_000_000,
+                1.0,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.segments_of("cpu").len(), segments);
+        db.close().unwrap();
     }
 
     /// A database that has lost its maintenance thread says so, before the
@@ -567,6 +607,91 @@ mod tests {
                 !db.segments_of("cpu").is_empty()
             }),
             "a point below the size threshold must reach a segment when max_unflushed_age elapses"
+        );
+        db.close().unwrap();
+    }
+
+    /// The age trigger yields to write backpressure, but only until its hard
+    /// cap. Without the cap, a compaction backlog could keep data in the WAL
+    /// forever.
+    #[test]
+    fn aged_flush_yields_to_backpressure_until_the_age_cap() {
+        let tmp = TempDir::new().unwrap();
+        build_segment_pile(tmp.path(), 20);
+
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(64 * 1024 * 1024)
+            .max_memtable_memory(64 * 1024 * 1024)
+            .maintenance_interval(Duration::ZERO)
+            .compaction_count_trigger(2)
+            .max_unflushed_age(Some(Duration::from_millis(100)))
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        let now_ns = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        db.insert(&test_point("cpu", "slow-device", now_ns, 1.0))
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(
+            db.segments_of("cpu").len(),
+            20,
+            "aged flush must yield while the group is under backpressure"
+        );
+        assert!(
+            db.shards.total_memory() > 0,
+            "the memtable must keep the point while the aged flush is deferred"
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || db.segments_of("cpu").len() > 20),
+            "the 10x age cap must force a flush despite backpressure"
+        );
+        db.close().unwrap();
+    }
+
+    /// A full memtable is not a candidate for backpressure deferral: it must
+    /// flush even when the group is above the heavy threshold.
+    #[test]
+    fn over_threshold_flush_ignores_backpressure() {
+        let tmp = TempDir::new().unwrap();
+        build_segment_pile(tmp.path(), 20);
+
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(1024)
+            .max_memtable_memory(1024 * 1024)
+            .maintenance_interval(Duration::ZERO)
+            .compaction_count_trigger(2)
+            .max_unflushed_age(Some(Duration::from_secs(60)))
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        let base = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let batch: Vec<Point> = (0..200)
+            .map(|i| test_point("cpu", "bulk-device", base + i, i as f64))
+            .collect();
+        let inserted = db.insert_batch(&batch).unwrap();
+        assert!(
+            inserted.is_complete(),
+            "the test batch must be fully accepted"
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(5), || db.segments_of("cpu").len() > 20),
+            "a memtable over its size threshold must flush despite backpressure"
         );
         db.close().unwrap();
     }

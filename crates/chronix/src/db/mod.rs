@@ -171,6 +171,9 @@ pub struct DatabaseStatistics {
     pub compaction_task_failures_total: u64,
     /// Whether a compaction pass currently holds the single-pass guard.
     pub compaction_running: bool,
+    /// Whether the current largest `(shard, measurement)` group is above the
+    /// write-backpressure threshold.
+    pub compaction_backpressure_active: bool,
 }
 
 impl DatabaseStatistics {
@@ -1619,6 +1622,40 @@ mod tests {
         drop(stream);
         assert_eq!(db.statistics().active_queries, 0);
         assert_eq!(db.statistics().query_inflight_bytes, 0);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn statistics_report_backpressure_when_a_group_exceeds_the_heavy_threshold() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .maintenance_interval(std::time::Duration::ZERO)
+            .compaction_count_trigger(2)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+
+        for i in 0..20u64 {
+            db.insert(&test_point(
+                "cpu",
+                "srv-1",
+                1_700_000_000_000_000_000 + i as i64 * 1_000_000_000,
+                i as f64,
+            ))
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let stats = db.statistics();
+        assert_eq!(
+            stats.max_segments_per_group, 20,
+            "the test must build the pileup backpressure keys on"
+        );
+        assert!(
+            stats.compaction_backpressure_active,
+            "20 segments with trigger=2 are above the 4x heavy threshold"
+        );
         db.close().unwrap();
     }
 

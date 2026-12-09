@@ -345,6 +345,10 @@ impl Chronix {
             .sum();
         let known_series_bytes = estimated_known_series_bytes(&self.known_series);
         let max_segments_per_group = self.catalog.read().max_segments_per_shard_measurement();
+        let compaction_backpressure_active = self
+            .compaction_picker
+            .backpressure_delay_ms(max_segments_per_group)
+            > 0;
         let frozen_memtable_bytes = self.shards.frozen_memory();
         let active_queries = self
             .active_queries
@@ -393,6 +397,8 @@ impl Chronix {
         gauge!("chronix_blooms_bytes").set(blooms_bytes as f64);
         gauge!("chronix_known_series_bytes").set(known_series_bytes as f64);
         gauge!("chronix_max_segments_per_group").set(max_segments_per_group as f64);
+        gauge!("chronix_compaction_backpressure_active")
+            .set(f64::from(u8::from(compaction_backpressure_active)));
         gauge!("chronix_frozen_memtable_bytes").set(frozen_memtable_bytes as f64);
         gauge!("chronix_active_queries").set(active_queries as f64);
         gauge!("chronix_query_inflight_bytes").set(query_inflight_bytes as f64);
@@ -430,6 +436,7 @@ impl Chronix {
             compaction_tasks_completed_total,
             compaction_task_failures_total,
             compaction_running,
+            compaction_backpressure_active,
         }
     }
 
