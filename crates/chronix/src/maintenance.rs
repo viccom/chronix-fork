@@ -108,8 +108,7 @@ fn spawn_flush(db: &Chronix) -> Result<()> {
     let stop = Arc::clone(&db.stop_flush);
     let alive = Arc::clone(&db.flush_alive);
     let threshold = db.config.memtable_flush_threshold;
-    let max_unflushed_age =
-        (!db.config.maintenance_interval.is_zero()).then_some(db.config.maintenance_interval);
+    let max_unflushed_age = db.config.max_unflushed_age;
     alive.store(true, std::sync::atomic::Ordering::Release);
     let handle = std::thread::Builder::new()
         .name("chronix::flush".into())
@@ -134,12 +133,13 @@ fn run_flush(
     max_unflushed_age: Option<Duration>,
 ) {
     let mut retry_at: Option<Instant> = None;
+    let tick = max_unflushed_age.map_or(IDLE_TICK, |age| age.min(IDLE_TICK));
     loop {
         {
             let (flag, cv) = wake;
             let mut requested = flag.lock();
             if !*requested {
-                cv.wait_for(&mut requested, IDLE_TICK);
+                cv.wait_for(&mut requested, tick);
             }
             *requested = false;
         }
@@ -506,20 +506,16 @@ mod tests {
         db.close().unwrap();
     }
 
-    /// Low-rate data must not wait for a size threshold it may never reach.
-    ///
-    /// The flush thread only drained a memtable once it crossed
-    /// `memtable_flush_threshold`; one point every few seconds stayed in the
-    /// WAL indefinitely (and across restarts, replayed every time). The
-    /// maintenance cadence is the upper bound on how long unflushed data may
-    /// sit in memory.
+    /// The maintenance cadence only schedules periodic passes; it is not an
+    /// implicit flush deadline.
     #[test]
-    fn a_low_rate_memtable_is_flushed_on_the_maintenance_cadence() {
+    fn maintenance_cadence_does_not_age_flush_a_low_rate_memtable() {
         let tmp = TempDir::new().unwrap();
         let config = ChronixConfig::builder()
             .data_dir(tmp.path())
             .memtable_flush_threshold(1024 * 1024)
-            .maintenance_interval(Duration::from_millis(100))
+            .maintenance_interval(Duration::from_millis(50))
+            .max_unflushed_age(None)
             .build()
             .unwrap();
         let db = Chronix::open(config).unwrap();
@@ -534,10 +530,43 @@ mod tests {
             .unwrap();
 
         assert!(
-            wait_until(Duration::from_secs(5), || {
+            !wait_until(Duration::from_secs(2), || !db.segments_of("cpu").is_empty()),
+            "only the size threshold or max_unflushed_age may flush a low-rate memtable"
+        );
+        db.close().unwrap();
+    }
+
+    /// Low-rate data must not wait for a size threshold it may never reach.
+    ///
+    /// The age trigger is independent of `maintenance_interval`: a zero
+    /// maintenance interval (no periodic passes) must still flush once the
+    /// configured unflushed-data age is reached.
+    #[test]
+    fn a_low_rate_memtable_is_flushed_on_the_age_trigger() {
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(1024 * 1024)
+            .maintenance_interval(Duration::ZERO)
+            .max_unflushed_age(Some(Duration::from_millis(100)))
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        let now_ns = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        db.insert(&test_point("cpu", "slow-device", now_ns, 1.0))
+            .unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
                 !db.segments_of("cpu").is_empty()
             }),
-            "a point below the size threshold must still reach a segment on the maintenance cadence"
+            "a point below the size threshold must reach a segment when max_unflushed_age elapses"
         );
         db.close().unwrap();
     }

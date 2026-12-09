@@ -649,12 +649,22 @@ pub struct ChronixConfig {
     /// How often the built-in maintenance thread compacts, materialises
     /// rollups, collects garbage and enforces retention (default: 30 s).
     ///
-    /// Flushes are not on this schedule — the thread flushes as soon as a
-    /// memtable crosses its threshold. `Duration::ZERO` disables the
-    /// periodic passes (flush-on-demand stays), for a caller that runs
+    /// This is polling cadence, not a flush deadline. Flushes happen as soon
+    /// as a memtable crosses `memtable_flush_threshold`, or when unflushed
+    /// data reaches [`Self::max_unflushed_age`]. `Duration::ZERO` disables
+    /// the periodic passes (flush-on-demand stays), for a caller that runs
     /// `compact()` and `enforce_retention()` on its own schedule.
     #[serde(default = "default_maintenance_interval")]
     pub maintenance_interval: Duration,
+    /// Maximum age of unflushed data before the flush thread drains the
+    /// memtable (default: `None`, disabled).
+    ///
+    /// Independent of [`Self::maintenance_interval`]. `None` leaves a
+    /// low-rate memtable in the WAL until it reaches
+    /// `memtable_flush_threshold` or the caller flushes explicitly. A
+    /// configured duration must be greater than zero.
+    #[serde(default)]
+    pub max_unflushed_age: Option<Duration>,
     /// Maximum number of distinct series in the database (default: 1M).
     pub max_series_cardinality: usize,
     /// Maximum query result size in bytes (default: 256 MB, 0 = unlimited).
@@ -779,6 +789,7 @@ impl ChronixConfig {
             .compaction_concurrency(1)
             .parallelism(Parallelism::Serial)
             .maintenance_interval(Duration::from_secs(60))
+            .max_unflushed_age(Some(Duration::from_secs(60)))
             .wal_fsync_policy(FsyncPolicy::Periodic(Duration::from_secs(5)))
             .wal_max_file_size(8 * 1024 * 1024) // 8 MB — bounded replay on tiny devices
             .build()
@@ -856,6 +867,11 @@ impl ChronixConfig {
         if self.compaction_concurrency == 0 {
             return Err(ConfigError::Validation {
                 message: "compaction_concurrency must be > 0".into(),
+            });
+        }
+        if self.max_unflushed_age.is_some_and(|age| age.is_zero()) {
+            return Err(ConfigError::Validation {
+                message: "max_unflushed_age must be > 0 when set; omit it to disable".into(),
             });
         }
         if self.compaction_max_tasks_per_pass > 4096 {
@@ -936,6 +952,7 @@ pub struct ChronixConfigBuilder {
     lvc_measurements: Option<HashSet<String>>,
     compaction_concurrency: usize,
     maintenance_interval: Duration,
+    max_unflushed_age: Option<Duration>,
     field_encryption: FieldEncryption,
     checkpoints: Checkpoints,
     read_only: bool,
@@ -979,6 +996,7 @@ impl Default for ChronixConfigBuilder {
             lvc_measurements: None,
             compaction_concurrency: 2,
             maintenance_interval: default_maintenance_interval(),
+            max_unflushed_age: None,
             field_encryption: FieldEncryption::default(),
             checkpoints: Checkpoints::default(),
             read_only: false,
@@ -1183,6 +1201,16 @@ impl ChronixConfigBuilder {
         self
     }
 
+    /// Set the maximum age of unflushed data before a time-triggered flush.
+    ///
+    /// `None` disables the age trigger. This is independent of
+    /// [`Self::maintenance_interval`], which only schedules periodic passes.
+    #[must_use]
+    pub fn max_unflushed_age(mut self, age: Option<Duration>) -> Self {
+        self.max_unflushed_age = age;
+        self
+    }
+
     /// Enable or disable the Last Value Cache.
     #[must_use]
     pub fn enable_last_value_cache(mut self, enable: bool) -> Self {
@@ -1365,6 +1393,7 @@ impl ChronixConfigBuilder {
             lvc_measurements: self.lvc_measurements,
             compaction_concurrency: self.compaction_concurrency,
             maintenance_interval: self.maintenance_interval,
+            max_unflushed_age: self.max_unflushed_age,
             max_series_cardinality: self.max_series_cardinality,
             max_query_result_bytes: self.max_query_result_bytes,
             max_active_queries: self.max_active_queries,
@@ -1547,6 +1576,42 @@ mod tests {
         assert_eq!(config.compaction_pass_budget, Duration::from_secs(30));
         assert_eq!(config.max_active_queries, 0);
         assert_eq!(config.max_series_cardinality, 1_000_000);
+        assert_eq!(config.max_unflushed_age, None);
+    }
+
+    #[test]
+    fn max_unflushed_age_is_independent_of_maintenance_interval() {
+        let config = ChronixConfig::builder()
+            .data_dir("./data")
+            .maintenance_interval(Duration::from_millis(50))
+            .max_unflushed_age(Some(Duration::from_millis(250)))
+            .build()
+            .unwrap();
+
+        assert_eq!(config.maintenance_interval, Duration::from_millis(50));
+        assert_eq!(config.max_unflushed_age, Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn builder_refuses_zero_max_unflushed_age() {
+        let err = ChronixConfig::builder()
+            .data_dir("./data")
+            .max_unflushed_age(Some(Duration::ZERO))
+            .build()
+            .unwrap_err();
+        assert!(err.to_string().contains("max_unflushed_age"), "{err}");
+    }
+
+    #[test]
+    fn max_unflushed_age_round_trips_through_toml() {
+        let config = ChronixConfig::builder()
+            .data_dir("./data")
+            .max_unflushed_age(Some(Duration::from_millis(250)))
+            .build()
+            .unwrap();
+        let text = toml::to_string_pretty(&config).unwrap();
+        let back: ChronixConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.max_unflushed_age, Some(Duration::from_millis(250)));
     }
 
     #[test]
