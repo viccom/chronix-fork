@@ -150,7 +150,20 @@ pub struct DatabaseStatistics {
     /// Approximate bytes held by running query scans.
     pub query_inflight_bytes: usize,
     /// Input bytes claimed by running compaction tasks.
+    ///
+    /// The footprint **committed for the whole pass**, held from selection
+    /// until the pass ends. It is a pass-boundary signal (the soak's RSS gate
+    /// reads a boundary as this returning to zero) and an upper bound on the
+    /// pass, **not** the bytes resident at any instant: the pass executes in
+    /// chunks and releases each chunk's inputs as it lands. For what is
+    /// actually resident, read `compaction_working_set_bytes`.
     pub compaction_inflight_bytes: usize,
+    /// Footprint of the compaction chunk executing right now.
+    ///
+    /// At most `compaction_concurrency` tasks, released chunk by chunk. This
+    /// is the number to compare against memory, and the one
+    /// `compaction_max_inflight_bytes` is meant to bound.
+    pub compaction_working_set_bytes: usize,
     /// Estimated frozen-memtable bytes currently being flushed.
     ///
     /// **Overlaps `memtable_memory_bytes`**, which already counts frozen
@@ -212,7 +225,7 @@ impl DatabaseStatistics {
     /// total.
     #[must_use]
     pub const fn transient_memory_bytes(&self) -> usize {
-        self.query_inflight_bytes + self.compaction_inflight_bytes
+        self.query_inflight_bytes + self.compaction_working_set_bytes
     }
 }
 
@@ -431,6 +444,8 @@ pub struct DbInner {
     pub(super) query_inflight_bytes: AtomicUsize,
     /// Input bytes claimed by running compaction tasks.
     pub(super) compaction_inflight_bytes: AtomicUsize,
+    /// Footprint of the compaction chunk executing right now (≤ concurrency).
+    pub(super) compaction_working_set_bytes: AtomicUsize,
     /// Estimated frozen-memtable bytes currently being flushed.
     pub(super) flush_inflight_bytes: AtomicUsize,
     /// CDC event bus for streaming change events.
@@ -1024,6 +1039,7 @@ impl Chronix {
                 active_queries: AtomicUsize::new(0),
                 query_inflight_bytes: AtomicUsize::new(0),
                 compaction_inflight_bytes: AtomicUsize::new(0),
+                compaction_working_set_bytes: AtomicUsize::new(0),
                 flush_inflight_bytes: AtomicUsize::new(0),
                 #[cfg(feature = "streaming")]
                 cdc_bus: EventBus::new(cdc_capacity),
@@ -1513,6 +1529,7 @@ mod tests {
         );
         stats.query_inflight_bytes = 1_000;
         stats.compaction_inflight_bytes = 2_000;
+        stats.compaction_working_set_bytes = 2_000;
         // A flush of the very memtable `resident` already counts, simulated at
         // the size the real handle would carry.
         stats.flush_inflight_bytes = stats.memtable_memory_bytes.max(4_000);
@@ -2600,6 +2617,73 @@ mod tests {
         db.close().unwrap();
         // At least one compaction should have run if we had enough segments
         let _ = compacted; // May be 0 if threshold wasn't met
+    }
+
+    #[test]
+    fn compaction_working_set_is_bounded_by_one_chunk() {
+        // The whole-pass footprint over-reads by pass/chunk (profile A: ~10x),
+        // so the number compared against memory is the chunk executing right
+        // now. With concurrency 1 and two groups, it must never exceed one
+        // group's footprint — and the pass-boundary signal must still span the
+        // whole pass, because the soak's RSS gate reads that as a boundary.
+        let tmp = TempDir::new().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(tmp.path())
+            .memtable_flush_threshold(128)
+            .compaction_count_trigger(2)
+            .compaction_concurrency(1)
+            .compaction_max_tasks_per_pass(0)
+            .maintenance_interval(std::time::Duration::ZERO)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        for measurement in ["m0", "m1"] {
+            for batch in 0..3 {
+                for i in 0..5 {
+                    db.insert(&test_point(measurement, "srv-1", batch * 100 + i, 1.0))
+                        .unwrap();
+                }
+                db.flush().unwrap();
+            }
+        }
+        let group_footprint = |measurement: &str| {
+            db.catalog
+                .read()
+                .all_segments()
+                .into_iter()
+                .filter(|entry| entry.measurement == measurement)
+                .map(|entry| entry.row_count * (8 + 156))
+                .sum::<u64>()
+        };
+        let one_group = group_footprint("m0");
+        assert!(one_group > 0, "fixture must have a non-zero footprint");
+
+        let mut peak_working_set = 0_usize;
+        let sampler_db = db.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler_stop = std::sync::Arc::clone(&stop);
+        let sampler = std::thread::spawn(move || {
+            while !sampler_stop.load(Ordering::Relaxed) {
+                peak_working_set =
+                    peak_working_set.max(sampler_db.statistics().compaction_working_set_bytes);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        });
+        let completed = db.compact().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+
+        assert_eq!(completed, 2, "both groups are compacted");
+        assert_eq!(
+            db.statistics().compaction_working_set_bytes,
+            0,
+            "the working set is released when the pass ends"
+        );
+        assert!(
+            peak_working_set <= one_group as usize,
+            "working set peak {peak_working_set} must not exceed one chunk ({one_group})"
+        );
+        db.close().unwrap();
     }
 
     #[test]

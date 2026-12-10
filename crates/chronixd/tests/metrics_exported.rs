@@ -55,6 +55,8 @@ const STATISTICS_GAUGES: &[&str] = &[
     "chronix_active_queries",
     "chronix_query_inflight_bytes",
     "chronix_compaction_inflight_bytes",
+    "chronix_compaction_working_set_bytes",
+    "chronix_compaction_backpressure_active",
     "chronix_flush_inflight_bytes",
     "chronix_storage_disk_usage_bytes",
 ];

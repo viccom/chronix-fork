@@ -359,6 +359,9 @@ impl Chronix {
         let compaction_inflight_bytes = self
             .compaction_inflight_bytes
             .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_working_set_bytes = self
+            .compaction_working_set_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
         let flush_inflight_bytes = self
             .flush_inflight_bytes
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -403,6 +406,7 @@ impl Chronix {
         gauge!("chronix_active_queries").set(active_queries as f64);
         gauge!("chronix_query_inflight_bytes").set(query_inflight_bytes as f64);
         gauge!("chronix_compaction_inflight_bytes").set(compaction_inflight_bytes as f64);
+        gauge!("chronix_compaction_working_set_bytes").set(compaction_working_set_bytes as f64);
         gauge!("chronix_flush_inflight_bytes").set(flush_inflight_bytes as f64);
         gauge!("chronix_compaction_pending_tasks").set(compaction_pending_tasks as f64);
         gauge!("chronix_compaction_deferred_tasks").set(compaction_deferred_tasks as f64);
@@ -429,6 +433,7 @@ impl Chronix {
             active_queries,
             query_inflight_bytes,
             compaction_inflight_bytes,
+            compaction_working_set_bytes,
             flush_inflight_bytes,
             compaction_pending_tasks,
             compaction_deferred_tasks,

@@ -196,6 +196,27 @@ Known coupling, not a bug: `shard_duration` also sets the absolute out-of-order 
 `retention/60` (12 h at 30 d), which widens the window from ±2 h to ±24 h; an explicit
 short shard narrows it just as fast (`60 s` ⇒ ±2 min).
 
+14. **Compaction working-set gauge** — `chronix/src/db/{mod,accessors,lifecycle}.rs`.
+    `DatabaseStatistics.compaction_working_set_bytes` (gauge
+    `chronix_compaction_working_set_bytes`) is the footprint of the compaction chunk
+    executing right now (at most `compaction_concurrency` tasks), released chunk by chunk.
+    `compaction_inflight_bytes` stays the whole-pass committed footprint and the pass-boundary
+    signal the soak's RSS gate keys on. The two differ by pass/chunk — profile A, run E4: 3.6–23.8
+    GiB committed against 0.17–1.24 GiB resident, about 19x (154 groups / concurrency 8).
+    `transient_memory_bytes()` now uses the working set.
+
+    **Tried and reverted (2026-12-09, run E4):** stop `select_pass_tasks` from trimming by
+    `compaction_max_inflight_bytes`, so that a pass reaches every group instead of deferring
+    two thirds of them. It did remove the deferral (deferred peak 142 → 0, backpressure
+    15.1% → 5.6% of samples, seed p99 33.6 → 13.8 ms) but the peak `max_group` stayed at 17
+    and **per-pass work stopped being bounded**. The byte budget was also capping rewrite
+    amplification: under a two-way size-tiered merge whose Tiny tier never graduates, every
+    pass rewrites each group's whole history, so within 30 minutes the pass grew from 5 s to
+    23.5 s and its committed footprint from 3.6 to 23.8 GiB. The selection change is
+    reverted; the gauge, the chunk-level guard and their tests stay. Artifacts:
+    `chronix-test-artifacts/history-bench-runs/20261209-compaction-e4-coverage-fix/`.
+    The amplification, not group coverage, is what has to be fixed next.
+
 ## Read records/s target (derived from mainstream reference)
 
 The user set the read bar as "up to 50 concurrent readers, and a returned-records

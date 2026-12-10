@@ -870,6 +870,12 @@ impl super::Chronix {
         // counter returning to zero, and its threshold (400 MiB/h) was calibrated
         // on that once-per-pass shape. Making the guard per-chunk would multiply
         // those boundaries and invalidate the calibration.
+        //
+        // What is resident *right now* is the chunk executing, registered
+        // separately below as `compaction_working_set_bytes`. The two differ by
+        // pass/chunk — profile A, run E4: 3.6–23.8 GiB committed against
+        // 0.17–1.24 GiB resident, about 19x (154 groups / concurrency 8) — so
+        // neither can stand in for the other.
         let compaction_bytes = tasks
             .iter()
             .map(|task| {
@@ -927,6 +933,14 @@ impl super::Chronix {
                     debug!("compaction pass stopped; deferring remaining tasks");
                     break;
                 }
+                let chunk_bytes = chunk
+                    .iter()
+                    .map(|task| {
+                        usize::try_from(task.estimated_task_footprint_bytes()).unwrap_or(usize::MAX)
+                    })
+                    .fold(0_usize, usize::saturating_add);
+                let _chunk_inflight =
+                    super::InflightBytesGuard::new(&self.compaction_working_set_bytes, chunk_bytes);
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|task| {
