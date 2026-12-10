@@ -225,6 +225,24 @@ lto = "thin"
 codegen-units = 1
 opt-level = 3
 
+# Debuginfo diet for the dev profile. A debug test binary here links
+# DataFusion statically and carries full debuginfo: the `chronix` crate alone
+# has ~62 integration-test binaries at 1.2-1.65 GiB each, plus ~37 examples at
+# ~270 MiB. Any change to a shared type (for example `DatabaseStatistics`)
+# relinks all of them, about 75 GiB per round, and cargo never reclaims the
+# previous generation. Measured 2026-12-10: 125 GiB of workspace-member
+# artifacts after a day of iteration.
+#
+# `line-tables-only` keeps file:line backtraces and drops variable/type
+# detail. Optimisation and test behaviour are unchanged. When a debugger needs
+# to inspect variables, build with `--profile dev-full`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev-full]
+inherits = "dev"
+debug = true
+
 # ── Workspace-wide lint configuration ───────────────────────────────
 [workspace.lints.rust]
 unsafe_code = "warn"

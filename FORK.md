@@ -137,6 +137,17 @@ Full rationale and evidence: `rs-iot/docs/designs/
 
 ## Verified on this fork (16 vCPU / 31 GiB dev box, `-j 2`)
 
+> **Build-artifact footprint.** `[profile.dev] debug = "line-tables-only"` (2026-12-10).
+> The `chronix` crate has ~62 integration-test binaries that each link DataFusion
+> statically; with full debuginfo they were 1.2–1.65 GiB each (plus ~37 examples at
+> ~270 MiB), so one change to a shared type relinked about 75 GiB, and a day of
+> iteration left 125 GiB of workspace-member artifacts. The same lib test binary is
+> 0.51 GiB with line tables only (−57%). Backtraces keep file:line; variable/type
+> detail is gone. To inspect variables in a debugger, build with `--profile dev-full`.
+> Test count is unchanged (312 lib tests). To reclaim space after heavy iteration,
+> `cargo clean -p <crate>` removes that crate's artifacts and keeps third-party
+> `.rlib`s, so the next build relinks rather than rebuilding DataFusion.
+
 | Gate | Result |
 |---|---|
 | Write 100k/s, 4 writers, 30 min | PASS avg 99,928/s, 0 err, 0 rejected, memtable peak 649 MiB, RSS 1.6 GiB, segments bounded ~5–7k |
