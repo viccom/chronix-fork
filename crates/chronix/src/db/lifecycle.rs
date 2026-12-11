@@ -1107,7 +1107,7 @@ impl super::Chronix {
         #[cfg(feature = "field-encryption")] field_encryption: &Option<
             super::encryption::ResolvedFieldEncryption,
         >,
-        #[cfg(not(feature = "field-encryption"))] _field_encryption: &(),
+        #[cfg(not(feature = "field-encryption"))] _field_encryption: (),
     ) -> Result<(usize, u64, std::collections::HashSet<String>, bool)> {
         if !wal_dir.is_dir() {
             return Ok((0, 0, std::collections::HashSet::new(), false));
@@ -1206,7 +1206,7 @@ impl super::Chronix {
         #[cfg(feature = "field-encryption")] field_encryption: &Option<
             super::encryption::ResolvedFieldEncryption,
         >,
-        #[cfg(not(feature = "field-encryption"))] _field_encryption: &(),
+        #[cfg(not(feature = "field-encryption"))] _field_encryption: (),
     ) -> Result<(usize, u64, std::collections::HashSet<String>, bool)> {
         if !wal_dir.is_dir() {
             return Ok((0, 0, std::collections::HashSet::new(), false));

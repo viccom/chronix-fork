@@ -1115,10 +1115,17 @@ impl Chronix {
         // crosses the threshold instead of landing the whole WAL in memory.
         // A read-only open keeps it all in memory instead: it writes nothing,
         // and a copied directory is small enough to have come off a device.
+        #[cfg(feature = "field-encryption")]
         let (replayed, skipped, series, flushed_during_replay) = if read_only {
             db.replay_wal_in_memory(&wal_dir, wal_floor, &field_encryption)?
         } else {
             db.replay_wal_streaming(&wal_dir, wal_floor, &field_encryption)?
+        };
+        #[cfg(not(feature = "field-encryption"))]
+        let (replayed, skipped, series, flushed_during_replay) = if read_only {
+            db.replay_wal_in_memory(&wal_dir, wal_floor, field_encryption)?
+        } else {
+            db.replay_wal_streaming(&wal_dir, wal_floor, field_encryption)?
         };
         db.replayed_records.store(replayed, Ordering::Release);
         db.replay_skipped_records.store(skipped, Ordering::Release);
@@ -1506,7 +1513,7 @@ mod tests {
         #[cfg(feature = "field-encryption")]
         let replay = db.replay_wal_streaming(&wal_dir, 0, &None);
         #[cfg(not(feature = "field-encryption"))]
-        let replay = db.replay_wal_streaming(&wal_dir, 0, &());
+        let replay = db.replay_wal_streaming(&wal_dir, 0, ());
         let (replayed, skipped, _, flushed_during_replay) = replay.unwrap();
 
         assert_eq!(replayed, 3, "all three records must be replayed");
