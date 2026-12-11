@@ -298,6 +298,46 @@ impl LastValueCache {
         self.update_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Update the cache only when the series is already cached.
+    ///
+    /// The write path uses this instead of [`update`](Self::update). A cold
+    /// cache must not be seeded by whichever point happens to arrive first:
+    /// after a restart, an out-of-order (older) point would become the cached
+    /// answer and `last_value` would return it without consulting the newer
+    /// flushed segments. Entries are therefore created by reads, after a full
+    /// scan, and writes only keep an existing entry fresh.
+    ///
+    /// Returns `true` when an existing entry was found (whether or not the
+    /// point was newer).
+    pub fn update_if_present(&self, point: &Point) -> bool {
+        let key = point.series_key();
+
+        if self.max_entries > 0 {
+            // Same lock order as `update` (order, then cache) to avoid a new
+            // order inversion with the existing eviction path.
+            let mut order = self.order.lock();
+            let Some(mut existing) = self.cache.get_mut(key) else {
+                return false;
+            };
+            if point.timestamp() >= existing.timestamp() {
+                *existing = point.clone();
+            }
+            order.touch(key);
+            drop(existing);
+            drop(order);
+        } else {
+            let Some(mut existing) = self.cache.get_mut(key) else {
+                return false;
+            };
+            if point.timestamp() >= existing.timestamp() {
+                *existing = point.clone();
+            }
+        }
+
+        self.update_count.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Look up the most recent point for a series.
     ///
     /// Returns `None` if the series has never been written to, or has
@@ -495,6 +535,26 @@ mod tests {
         lvc.update(&make_point("srv1", 1.0, 100));
         lvc.update(&make_point("srv1", 2.0, 200));
         assert_eq!(lvc.update_count(), 2);
+    }
+
+    #[test]
+    fn update_if_present_never_creates_an_entry() {
+        let lvc = LastValueCache::new();
+        assert!(!lvc.update_if_present(&make_point("srv1", 1.0, 100)));
+        assert!(lvc.is_empty(), "a cold cache must not be seeded by a write");
+        assert_eq!(lvc.update_count(), 0);
+    }
+
+    #[test]
+    fn update_if_present_keeps_the_newest_existing_point() {
+        let lvc = LastValueCache::new();
+        lvc.update(&make_point("srv1", 1.0, 100));
+        assert!(lvc.update_if_present(&make_point("srv1", 2.0, 200)));
+        assert!(lvc.update_if_present(&make_point("srv1", 1.5, 150)));
+
+        let tags = BTreeMap::from([("host".to_string(), "srv1".to_string())]);
+        assert_eq!(lvc.get("cpu", &tags).unwrap().timestamp(), 200);
+        assert_eq!(lvc.update_count(), 3);
     }
 
     #[test]

@@ -1096,6 +1096,55 @@ fn last_value_from_flushed_segments() {
     db.close().unwrap();
 }
 
+/// A cold LVC must not be seeded by the first write. Before the fix, a late
+/// (older) point arriving after a restart became the cached answer and
+/// `last_value` returned it without consulting the newer flushed segment.
+#[test]
+fn last_value_ignores_an_out_of_order_point_after_restart_with_lvc() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().to_path_buf();
+    let config = || {
+        ChronixConfig::builder()
+            .data_dir(&path)
+            .memtable_flush_threshold(1024 * 1024)
+            .enable_last_value_cache(true)
+            .build()
+            .unwrap()
+    };
+    let lv_tags = tags! { "host" => "srv-1", "region" => "us-east" };
+
+    {
+        let db = Chronix::open(config()).unwrap();
+        db.insert(&cpu_point("srv-1", 2_000, 92.0)).unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+
+    {
+        let db = Chronix::open(config()).unwrap();
+        // The first write after restart is older than the flushed point.
+        db.insert(&cpu_point("srv-1", 1_000, 91.0)).unwrap();
+
+        let first = db.last_value("cpu", &lv_tags).unwrap().expect("series");
+        assert_eq!(
+            first.timestamp(),
+            2_000,
+            "the flushed newer point must win over a late memtable point"
+        );
+
+        // The full scan seeds the cache; the next call must stay correct.
+        let second = db.last_value("cpu", &lv_tags).unwrap().expect("series");
+        assert_eq!(second.timestamp(), 2_000);
+
+        // Once an entry exists, a newer write refreshes it.
+        db.insert(&cpu_point("srv-1", 3_000, 93.0)).unwrap();
+        let third = db.last_value("cpu", &lv_tags).unwrap().expect("series");
+        assert_eq!(third.timestamp(), 3_000);
+
+        db.close().unwrap();
+    }
+}
+
 // ── Drop measurement cleans bloom files ────────────────────────────
 
 #[test]

@@ -651,20 +651,7 @@ impl super::Chronix {
                 .is_tombstoned_in(&canonical, ts, segment)
         };
 
-        // 0. Check last-value cache (fastest path). The delete path evicts the
-        // cache for every series it tombstones, so a hit here is live — but a
-        // ranged delete leaves neighbouring points cached, so the entry is
-        // still checked against the tombstone rather than trusted.
-        if let Some(cached) = self.lvc.get_by_key(&key)
-            && !self
-                .tombstones
-                .read()
-                .covers(&canonical, cached.timestamp())
-        {
-            return Ok(Some(cached));
-        }
-
-        // 1. Take the memtable's newest point as a *candidate*.
+        // 0. Take the memtable's newest point as a *candidate*.
         //
         // It is not automatically the answer. Writes are accepted up to
         // ±2 shards out of order, so a late arrival can sit in the memtable
@@ -689,7 +676,9 @@ impl super::Chronix {
             .into_iter()
             .last();
 
-        // 2. Check on-disk segments in reverse time order (with bloom pruning)
+        // 1. Snapshot on-disk segments (with bloom pruning) in reverse time
+        // order. The same snapshot both validates the LVC entry and drives the
+        // fallback scan below.
         //
         // The lease is taken under the catalog read lock for the same reason
         // the scan takes one: the loop below opens these paths later, and a
@@ -718,19 +707,71 @@ impl super::Chronix {
             (segs, lease)
         };
 
+        // 2. Check last-value cache. A hit is trustworthy only if neither the
+        // memtable nor any segment that may contain this series has a newer
+        // point. The old code returned the cached point unconditionally, so a
+        // cold restart followed by an out-of-order (older) insert could pin a
+        // stale point in the cache for ever.
+        //
+        // The delete path evicts the cache for every series it tombstones, but
+        // a ranged delete leaves neighbouring points cached, so the entry is
+        // still checked against the tombstone rather than trusted.
+        let cached = self.lvc.get_by_key(&key).filter(|cached| {
+            !self
+                .tombstones
+                .read()
+                .covers(&canonical, cached.timestamp())
+        });
+        if let Some(cached) = &cached {
+            let memtable_newer = memtable_best
+                .as_ref()
+                .is_some_and(|point| point.timestamp() > cached.timestamp());
+            let segment_newer = entries
+                .first()
+                .is_some_and(|entry| entry.max_timestamp > cached.timestamp());
+            if !memtable_newer && !segment_newer {
+                // A concurrent writer may have refreshed the entry after our
+                // snapshot; never return an older value than the cache now
+                // holds. A write that lands after this re-read is concurrent
+                // with the query and does not invalidate the answer.
+                if let Some(latest) = self.lvc.get_by_key(&key)
+                    && latest.timestamp() > cached.timestamp()
+                    && !self
+                        .tombstones
+                        .read()
+                        .covers(&canonical, latest.timestamp())
+                {
+                    return Ok(Some(latest));
+                }
+                return Ok(Some(cached.clone()));
+            }
+        }
+
+        // 3. Seed the scan with the best in-memory/cache candidate. The cache
+        // may be newer than the memtable when the queried series is not the
+        // one that advanced a shared measurement's segment.max_timestamp.
+        let mut best_point = memtable_best;
+        if let Some(cached) = cached
+            && best_point
+                .as_ref()
+                .is_none_or(|point| cached.timestamp() > point.timestamp())
+        {
+            best_point = Some(cached);
+        }
+
         // Track the best result across ALL segments. We cannot return after
         // the first hit because `entry.max_timestamp` is the max across ALL
         // series in the segment, not just the queried series. A segment with
         // a high overall max_timestamp might contain an old point for our
         // target series, while a later segment could have a newer one.
-        let mut global_best_ts: Option<i64> = memtable_best.as_ref().map(Point::timestamp);
-        let mut global_best_batch: Option<RecordBatch> = None;
-        let mut global_best_idx: Option<usize> = None;
+        let mut best_ts: Option<i64> = best_point.as_ref().map(Point::timestamp);
+        let mut best_batch: Option<RecordBatch> = None;
+        let mut best_idx: Option<usize> = None;
 
         for entry in &entries {
             // If this segment's max_timestamp can't beat our global best,
             // all remaining segments are also older (sorted desc) — stop.
-            if let Some(best) = global_best_ts
+            if let Some(best) = best_ts
                 && entry.max_timestamp <= best
             {
                 break;
@@ -802,21 +843,32 @@ impl super::Chronix {
 
             // Update global best if this segment has a newer point.
             if let Some(seg_ts) = seg_best_ts
-                && global_best_ts.is_none_or(|best| seg_ts > best)
+                && best_ts.is_none_or(|best| seg_ts > best)
             {
-                global_best_ts = Some(seg_ts);
-                global_best_batch = seg_best_batch;
-                global_best_idx = seg_best_idx;
+                best_ts = Some(seg_ts);
+                best_batch = seg_best_batch;
+                best_idx = seg_best_idx;
             }
         }
 
-        // A segment row only replaces the memtable candidate if it is strictly
-        // newer, which `global_best_ts` already enforced above.
-        if let (Some(batch), Some(idx)) = (global_best_batch, global_best_idx) {
-            return Self::row_to_point(&batch, idx, measurement, tags).map(Some);
-        }
+        // A segment row only replaces the in-memory/cache candidate if it is
+        // strictly newer, which `best_ts` already enforced above.
+        let best = if let (Some(batch), Some(idx)) = (best_batch, best_idx) {
+            Self::row_to_point(&batch, idx, measurement, tags)?
+        } else if let Some(point) = best_point {
+            point
+        } else {
+            return Ok(None);
+        };
 
-        Ok(memtable_best)
+        // Seed the cache only after a full scan. Writes deliberately never
+        // create entries (`update_if_present`), so this is the one place a
+        // series becomes cacheable, and the value is known not to be superseded
+        // by any segment observed during the scan.
+        if self.lvc_enabled_for(measurement) {
+            self.lvc.update(&best);
+        }
+        Ok(Some(best))
     }
 
     /// Extract a single row from a `RecordBatch` and reconstruct a `Point`.

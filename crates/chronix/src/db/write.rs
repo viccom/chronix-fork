@@ -400,7 +400,10 @@ impl super::Chronix {
                 });
             }
             if self.lvc_enabled_for(point.series_key().measurement()) {
-                self.lvc.update(point);
+                // Create cache entries only on the read path: a cold restart
+                // followed by an out-of-order point must not make that older
+                // point the cached answer (see `LastValueCache::update_if_present`).
+                self.lvc.update_if_present(point);
             }
         }
         #[cfg(feature = "streaming")]

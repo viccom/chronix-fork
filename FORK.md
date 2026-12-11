@@ -218,6 +218,28 @@ Known coupling, not a bug: `shard_duration` also sets the absolute out-of-order 
 `retention/60` (12 h at 30 d), which widens the window from ±2 h to ±24 h; an explicit
 short shard narrows it just as fast (`60 s` ⇒ ±2 min).
 
+### Batch F / LVC correctness (2026-12-11)
+
+14. **The last-value cache can no longer be poisoned by a cold-start late write** —
+    `chronix-engine/src/cache/lvc.rs`, `chronix/src/db/write.rs`,
+    `chronix/src/db/query.rs`. `last_value` used to trust a cache hit unconditionally,
+    while the write path inserted every point into the LVC. After a restart the cache
+    is empty, so an out-of-order (older) point arriving first became the cached answer;
+    `last_value` then returned it instead of the newer flushed point, for ever.
+
+    Writes now call `update_if_present`: they refresh an existing entry but never create
+    one. Entries are created only by `last_value` after a full scan. A cache hit is
+    additionally validated against the memtable candidate and the newest bloom-filtered
+    segment for the measurement, and re-read once after validation so a concurrent write
+    that refreshes the entry cannot be missed. The scan result is written back to the LVC
+    before returning, restoring the fast path for subsequent current-value queries.
+
+    Tests: `update_if_present_never_creates_an_entry`,
+    `update_if_present_keeps_the_newest_existing_point`, and the integration test
+    `last_value_ignores_an_out_of_order_point_after_restart_with_lvc` (restart → late
+    older point → return flushed newer point → seeded cache stays correct → newer write
+    refreshes it).
+
 14. **Compaction working-set gauge** — `chronix/src/db/{mod,accessors,lifecycle}.rs`.
     `DatabaseStatistics.compaction_working_set_bytes` (gauge
     `chronix_compaction_working_set_bytes`) is the footprint of the compaction chunk

@@ -3137,13 +3137,22 @@ mod tests {
         db.insert(&p_cpu).unwrap();
         db.insert(&p_mem).unwrap();
 
-        // cpu should be in LVC
         let tags_cpu = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
+        // Writes only refresh existing entries; the read path seeds them.
+        assert!(
+            db.lvc.get("cpu", &tags_cpu).is_none(),
+            "a write must not create an LVC entry"
+        );
+        db.last_value("cpu", &tags_cpu).unwrap();
         let cached_cpu = db.lvc.get("cpu", &tags_cpu);
-        assert!(cached_cpu.is_some(), "cpu should be cached in LVC");
+        assert!(
+            cached_cpu.is_some(),
+            "cpu should be cached after last_value"
+        );
 
         // mem should NOT be in LVC (per-measurement opt-in excludes it)
         let tags_mem = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
+        db.last_value("mem", &tags_mem).unwrap();
         let cached_mem = db.lvc.get("mem", &tags_mem);
         assert!(cached_mem.is_none(), "mem should NOT be cached in LVC");
 
