@@ -9,10 +9,10 @@ use tracing::{debug, info, warn};
 
 /// Return free glibc arenas to the OS after a large transient working set.
 ///
-/// This is Linux-only and deliberately a no-op elsewhere: macOS/Windows do
-/// not expose `malloc_trim`, and the allocator A/B showed the glibc retained
-/// high-water mark is a Linux deployment concern.
-#[cfg(target_os = "linux")]
+/// This is glibc-only and deliberately a no-op elsewhere: musl, macOS and
+/// Windows do not expose `malloc_trim`, and the allocator A/B showed the glibc
+/// retained high-water mark is a glibc deployment concern.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[expect(unsafe_code, reason = "glibc malloc_trim is an FFI allocator call")]
 fn trim_allocator() {
     // SAFETY: `malloc_trim` is a glibc allocator housekeeping call with no
@@ -23,7 +23,7 @@ fn trim_allocator() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_allocator() {}
 
 use chronix_core::{SegmentState, ShardId};
