@@ -28,5 +28,5 @@ pub use error::CompactionError;
 pub use executor::CompactionExecutor;
 pub use picker::{
     CompactionLevel, CompactionPicker, CompactionPolicy, CompactionStrategy, CompactionTask,
-    SegmentState, SizeTier, WriteAmpTracker,
+    PickOutcome, SegmentState, SizeTier, WriteAmpTracker,
 };

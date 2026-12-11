@@ -307,12 +307,12 @@ impl CompactionTask {
 
     /// Whether the splitter had room to make this task smaller.
     ///
-    /// Mirrors [`split_by_task_footprint`]'s floor: below four inputs it emits
-    /// the group whole, because two inputs is the smallest merge that *reduces*
-    /// a group's count and a trailing singleton gets folded back into the
-    /// previous chunk. So a group of two or three sealed-shard segments that
-    /// exceeds `max_input_bytes` is the smallest legal unit there is — nobody
-    /// will ever hand the executor a smaller one.
+    /// Mirrors the planner's floor: below four inputs it emits the run whole,
+    /// because two inputs is the smallest merge that *reduces* a group's count
+    /// and a trailing singleton gets folded back into the previous chunk. So a
+    /// group of two or three sealed-shard segments that exceeds
+    /// `max_input_bytes` is the smallest legal unit there is — nobody will ever
+    /// hand the executor a smaller one.
     ///
     /// The executor asks this before refusing a task over the cap.
     #[must_use]
@@ -325,6 +325,18 @@ impl CompactionTask {
     pub fn output_path(&self) -> PathBuf {
         self.output.resolve(&self.segments_dir)
     }
+}
+
+/// What one [`CompactionPicker`] call produced, and what it had to leave alone.
+#[derive(Debug, Default)]
+pub struct PickOutcome {
+    /// Tasks the planner could emit.
+    pub tasks: Vec<CompactionTask>,
+    /// Adjacent pairs whose merge would exceed `max_input_bytes`.
+    ///
+    /// Terminal pairs are not failures: no task is emitted for them, so the
+    /// executor never reads and refuses them on every pass.
+    pub unmergeable_pairs: usize,
 }
 
 /// Hybrid compaction picker combining TWCS and size-tiered strategies.
@@ -408,6 +420,7 @@ impl CompactionPicker {
         output_dir: &std::path::Path,
     ) -> Vec<CompactionTask> {
         self.pick_from_level(segments, output_dir, CompactionLevel::L0, None, false)
+            .tasks
     }
 
     /// Pick with the current active shard known, so sealed shards use the
@@ -419,6 +432,28 @@ impl CompactionPicker {
         output_dir: &std::path::Path,
         active_shard: Option<ShardId>,
     ) -> Vec<CompactionTask> {
+        self.pick_from_level(
+            segments,
+            output_dir,
+            CompactionLevel::L0,
+            active_shard,
+            true,
+        )
+        .tasks
+    }
+
+    /// Plan with the current active shard known, returning both the tasks and
+    /// the number of adjacent pairs that are terminal under `max_input_bytes`.
+    ///
+    /// This is the statistics-bearing entry point; [`pick_with_active_shard`]
+    /// is the task-only wrapper used by older callers.
+    #[must_use]
+    pub fn plan_with_active_shard(
+        &self,
+        segments: &[SegmentCatalogEntry],
+        output_dir: &std::path::Path,
+        active_shard: Option<ShardId>,
+    ) -> PickOutcome {
         self.pick_from_level(
             segments,
             output_dir,
@@ -439,6 +474,7 @@ impl CompactionPicker {
         source_level: CompactionLevel,
     ) -> Vec<CompactionTask> {
         self.pick_from_level(segments, output_dir, source_level, None, false)
+            .tasks
     }
 
     fn pick_from_level(
@@ -448,7 +484,7 @@ impl CompactionPicker {
         source_level: CompactionLevel,
         active_shard: Option<ShardId>,
         apply_sealed_threshold: bool,
-    ) -> Vec<CompactionTask> {
+    ) -> PickOutcome {
         let target_level = source_level.next();
 
         // Group by (shard_id, measurement)
@@ -460,7 +496,7 @@ impl CompactionPicker {
                 .push(seg);
         }
 
-        let mut tasks = Vec::new();
+        let mut outcome = PickOutcome::default();
 
         match self.policy.strategy {
             CompactionStrategy::Twcs => {
@@ -471,11 +507,17 @@ impl CompactionPicker {
                     target_level,
                     active_shard,
                     apply_sealed_threshold,
-                    &mut tasks,
+                    &mut outcome,
                 );
             }
             CompactionStrategy::SizeTiered => {
-                self.pick_size_tiered(&groups, output_dir, source_level, target_level, &mut tasks);
+                self.pick_size_tiered(
+                    &groups,
+                    output_dir,
+                    source_level,
+                    target_level,
+                    &mut outcome,
+                );
             }
             CompactionStrategy::Hybrid => {
                 // TWCS first (count-based), then size-tiered for remaining groups
@@ -486,7 +528,7 @@ impl CompactionPicker {
                     target_level,
                     active_shard,
                     apply_sealed_threshold,
-                    &mut tasks,
+                    &mut outcome,
                 );
                 // Size-tiered pass on groups NOT already selected by TWCS
                 let remaining: BTreeMap<(ShardId, &str), Vec<&SegmentCatalogEntry>> = groups
@@ -498,12 +540,12 @@ impl CompactionPicker {
                     output_dir,
                     source_level,
                     target_level,
-                    &mut tasks,
+                    &mut outcome,
                 );
             }
         }
 
-        tasks
+        outcome
     }
 
     /// TWCS pass: trigger when count ≥ threshold.
@@ -517,7 +559,7 @@ impl CompactionPicker {
         target_level: CompactionLevel,
         active_shard: Option<ShardId>,
         apply_sealed_threshold: bool,
-        tasks: &mut Vec<CompactionTask>,
+        outcome: &mut PickOutcome,
     ) -> std::collections::BTreeSet<(ShardId, &'a str)> {
         let mut selected = std::collections::BTreeSet::new();
 
@@ -529,9 +571,11 @@ impl CompactionPicker {
             if group.len() >= threshold {
                 let mut sorted = group.clone();
                 sorted.sort_by_key(|segment| segment.segment_id);
-                for chunk in split_by_task_footprint(&sorted, self.max_input_bytes) {
+                let (chunks, unmergeable) = plan_group_tasks(&sorted, self.max_input_bytes, 2);
+                outcome.unmergeable_pairs = outcome.unmergeable_pairs.saturating_add(unmergeable);
+                for chunk in chunks {
                     let output = Self::output_file(*shard_id, measurement, &chunk);
-                    tasks.push(CompactionTask {
+                    outcome.tasks.push(CompactionTask {
                         shard_id: *shard_id,
                         input_segments: chunk.into_iter().cloned().collect(),
                         source_level,
@@ -540,6 +584,9 @@ impl CompactionPicker {
                         output,
                     });
                 }
+                // Mark the group even when every pair is terminal: letting the
+                // size-tiered pass re-examine it would count the same terminal
+                // pair twice in hybrid mode.
                 selected.insert((*shard_id, *measurement));
             }
         }
@@ -554,7 +601,7 @@ impl CompactionPicker {
         output_dir: &std::path::Path,
         source_level: CompactionLevel,
         target_level: CompactionLevel,
-        tasks: &mut Vec<CompactionTask>,
+        outcome: &mut PickOutcome,
     ) {
         for ((shard_id, measurement), group) in groups {
             // Sub-group by size tier
@@ -591,9 +638,15 @@ impl CompactionPicker {
                 // refuses with `InputTooLarge`.
                 let mut sorted = tier_segments;
                 sorted.sort_by_key(|segment| segment.segment_id);
-                for chunk in split_by_task_footprint(&sorted, self.max_input_bytes) {
+                let (chunks, unmergeable) = plan_group_tasks(
+                    &sorted,
+                    self.max_input_bytes,
+                    self.policy.size_tier_threshold,
+                );
+                outcome.unmergeable_pairs = outcome.unmergeable_pairs.saturating_add(unmergeable);
+                for chunk in chunks {
                     let output = Self::output_file(*shard_id, measurement, &chunk);
-                    tasks.push(CompactionTask {
+                    outcome.tasks.push(CompactionTask {
                         shard_id: *shard_id,
                         input_segments: chunk.into_iter().cloned().collect(),
                         source_level,
@@ -643,56 +696,116 @@ impl CompactionPicker {
     }
 }
 
-fn split_by_task_footprint<'a>(
-    group: &[&'a SegmentCatalogEntry],
-    max_decoded_bytes: u64,
-) -> Vec<Vec<&'a SegmentCatalogEntry>> {
-    if max_decoded_bytes == 0 || group.len() < SPLIT_MIN_GROUP {
-        // Below four segments there is no way to split and keep two inputs per
-        // task, and two inputs is the minimum that makes a merge *reduce* the
-        // group's segment count. Emitting the group whole is the honest failure
-        // mode of a cap that is too small: it costs memory it promised to save,
-        // rather than silently spinning.
-        return vec![group.to_vec()];
-    }
-    let mut chunks: Vec<Vec<&'a SegmentCatalogEntry>> = Vec::new();
-    let mut current: Vec<&'a SegmentCatalogEntry> = Vec::new();
-    let mut bytes = 0_u64;
-    for segment in group {
-        // Same quantity the executor measures, so a chunk the picker emits is a
-        // chunk the executor will actually run.
-        let segment_bytes = footprint_bytes_of(segment);
-        if current.len() >= 2 && bytes.saturating_add(segment_bytes) > max_decoded_bytes {
-            chunks.push(std::mem::take(&mut current));
-            bytes = 0;
-        }
-        current.push(*segment);
-        bytes = bytes.saturating_add(segment_bytes);
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    // A trailing singleton cannot merge with anything — fold it back into the
-    // previous chunk even though that overshoots the cap, for the same reason as
-    // above: a one-input task rewrites bytes without converging.
-    if chunks.len() > 1 && chunks.last().is_some_and(|c| c.len() == 1) {
-        let tail = chunks.pop().expect("len checked above");
-        chunks
-            .last_mut()
-            .expect("a second chunk exists")
-            .extend(tail);
-    }
-    chunks
+/// Largest size ratio between the members of one merge. A segment is never
+/// rewritten to absorb a neighbour less than a quarter of its own size.
+const SIZE_RUN_RATIO: u64 = 4;
+
+/// Upper bound of the Arrow bytes a segment decodes to: one 64-bit slot per
+/// column per row.
+///
+/// Profile A measures 24 B/row against this 32 B/row, so the planner
+/// under-promises; a schema with wide string columns can overshoot, and the
+/// refusal memo in `db/lifecycle.rs` is what catches that.
+fn decoded_bytes_of(segment: &SegmentCatalogEntry) -> u64 {
+    segment
+        .row_count
+        .saturating_mul(u64::from(segment.column_count.max(1)) * 8)
 }
 
-/// The smallest group the footprint splitter is willing to cut.
+/// Split an id-ordered list into runs of similar decoded size.
+fn size_runs<'a>(sorted: &[&'a SegmentCatalogEntry]) -> Vec<Vec<&'a SegmentCatalogEntry>> {
+    let mut runs: Vec<Vec<&SegmentCatalogEntry>> = Vec::new();
+    let (mut low, mut high) = (0_u64, 0_u64);
+    for &segment in sorted {
+        let bytes = decoded_bytes_of(segment);
+        let joins = match runs.last_mut() {
+            Some(run)
+                if bytes <= low.saturating_mul(SIZE_RUN_RATIO)
+                    && high <= bytes.saturating_mul(SIZE_RUN_RATIO) =>
+            {
+                run.push(segment);
+                true
+            }
+            _ => false,
+        };
+        if joins {
+            low = low.min(bytes);
+            high = high.max(bytes);
+        } else {
+            runs.push(vec![segment]);
+            low = bytes;
+            high = bytes;
+        }
+    }
+    runs
+}
+
+/// Plan the merges for one id-ordered candidate list.
 ///
-/// Two inputs is the minimum merge that reduces a group's segment count, so
-/// cutting below that turns compaction into a rewrite that buys nothing. Kept
-/// as a named constant because [`CompactionTask::is_splittable`] — which the
-/// executor uses to decide whether refusing a task can ever help — has to
-/// agree with it exactly; a second literal drifting here would silently
-/// re-introduce the stall.
+/// `max_input_bytes` is the executor's hard cap (`0` = unlimited); the planner
+/// fills chunks to half of it. Returns the tasks and the number of adjacent
+/// pairs that can never be merged because they exceed the cap.
+fn plan_group_tasks<'a>(
+    sorted: &[&'a SegmentCatalogEntry],
+    max_input_bytes: u64,
+    min_run_len: usize,
+) -> (Vec<Vec<&'a SegmentCatalogEntry>>, usize) {
+    let target = max_input_bytes / 2;
+    let mut tasks = Vec::new();
+    let mut unmergeable_pairs = 0;
+    for run in size_runs(sorted) {
+        if run.len() < min_run_len.max(2) {
+            continue;
+        }
+        let run_start = tasks.len();
+        let mut chunk: Vec<&SegmentCatalogEntry> = Vec::new();
+        let mut bytes = 0_u64;
+        for segment in run {
+            let next = decoded_bytes_of(segment);
+            let over_target = max_input_bytes != 0 && bytes.saturating_add(next) > target;
+            let over_cap = max_input_bytes != 0 && bytes.saturating_add(next) > max_input_bytes;
+            if !chunk.is_empty() && over_target && (chunk.len() > 1 || over_cap) {
+                if chunk.len() == 1 {
+                    // This input cannot pair with anything to its right inside
+                    // the cap: it stays, and the pair is reported as terminal.
+                    unmergeable_pairs += 1;
+                    chunk.clear();
+                } else {
+                    tasks.push(std::mem::take(&mut chunk));
+                }
+                bytes = 0;
+            }
+            chunk.push(segment);
+            bytes = bytes.saturating_add(next);
+        }
+        if chunk.len() >= 2 {
+            tasks.push(chunk);
+        } else if chunk.len() == 1 && tasks.len() > run_start {
+            // A trailing singleton is folded back into the previous chunk of
+            // the same run while that stays inside the hard cap.
+            if let Some(last) = tasks.last_mut() {
+                let folded: u64 = last
+                    .iter()
+                    .map(|segment| decoded_bytes_of(segment))
+                    .sum::<u64>()
+                    + bytes;
+                if max_input_bytes == 0 || folded <= max_input_bytes {
+                    last.push(chunk.pop().expect("len checked above"));
+                }
+            }
+        }
+    }
+    (tasks, unmergeable_pairs)
+}
+
+/// The smallest input list [`CompactionTask::is_splittable`] will call
+/// splittable.
+///
+/// Two inputs is the minimum merge that reduces a group's segment count, but
+/// below four inputs the planner has no room left to cut: it either emits the
+/// whole run or leaves a terminal pair alone. Kept as a named constant because
+/// the executor uses it to decide whether refusing a task can ever help; a
+/// second literal drifting here would silently re-introduce the stall.
 const SPLIT_MIN_GROUP: usize = 4;
 
 /// Decoded footprint of one catalog entry. See [`CompactionTask::estimated_task_footprint_bytes`].
@@ -764,29 +877,17 @@ mod tests {
     }
 
     #[test]
-    fn picker_splits_a_group_when_input_bytes_exceed_the_limit() {
-        // 5 segments of 136 KB decoded each; a 250-byte cap cannot be honoured,
-        // so what matters is the two invariants that survive any cap: every
-        // segment is covered, and no task is a single-segment no-op rewrite.
+    fn a_cap_below_every_pair_emits_nothing_and_reports_it() {
+        // Every adjacent pair is over the cap, so the planner must leave the
+        // group alone instead of emitting a task the executor will refuse on
+        // every pass.
         let picker = CompactionPicker::new(4).with_max_input_bytes(250);
         let segments = (1..=5)
             .map(|id| test_entry_sized(id, 0, "cpu", 100))
             .collect::<Vec<_>>();
-        let tasks = picker.pick(&segments, std::path::Path::new("/out"));
-        assert!(
-            tasks.len() >= 2,
-            "five segments over a 250-byte decoded cap must split"
-        );
-        let covered: usize = tasks.iter().map(|task| task.input_segments.len()).sum();
-        assert_eq!(covered, 5, "every input segment must be covered");
-        assert!(
-            tasks.iter().all(|task| task.input_segments.len() >= 2),
-            "no single-segment no-op task: {:?}",
-            tasks
-                .iter()
-                .map(|t| t.input_segments.len())
-                .collect::<Vec<_>>()
-        );
+        let outcome = plan(&picker, &segments);
+        assert!(outcome.tasks.is_empty());
+        assert_eq!(outcome.unmergeable_pairs, 4);
     }
 
     /// The cap has to be measured the **same way** the executor measures it.
@@ -833,35 +934,256 @@ mod tests {
         }
     }
 
-    /// The cap yields to convergence, and the invariants that must hold whatever
-    /// the cap says: nothing dropped, and no task of one segment.
+    /// The invariants that hold whatever the cap says: no task over the cap,
+    /// no task of one segment, and a cap below every pair reports the terminal
+    /// pairs instead of emitting work that can never run.
     #[test]
-    fn the_cap_never_produces_no_op_single_segment_tasks_or_drops_input() {
-        for cap in [0_u64, 1, 200_000, 272_000, 300_000, 1_000_000, 10_000_000] {
+    fn no_task_ever_exceeds_the_cap_or_has_one_input() {
+        for cap in [1_u64, 200_000, 272_000, 300_000, 1_000_000, 10_000_000] {
             for count in [2_usize, 3, 4, 6, 9] {
                 let picker = CompactionPicker::new(2).with_max_input_bytes(cap);
                 let segments = (1..=count as u64)
                     .map(|id| test_entry_sized(id, 0, "cpu", 100))
                     .collect::<Vec<_>>();
-                let tasks = picker.pick(&segments, std::path::Path::new("/out"));
-                let covered: usize = tasks.iter().map(|t| t.input_segments.len()).sum();
-                assert_eq!(
-                    covered, count,
-                    "cap={cap} count={count}: every segment must be covered exactly once"
-                );
-                assert!(
-                    !tasks.is_empty(),
-                    "cap={cap} count={count}: a triggered group must produce work"
-                );
-                assert!(
-                    tasks.iter().all(|t| t.input_segments.len() >= 2),
-                    "cap={cap} count={count}: {:?}",
-                    tasks
-                        .iter()
-                        .map(|t| t.input_segments.len())
-                        .collect::<Vec<_>>()
-                );
+                let outcome = plan(&picker, &segments);
+                let covered: usize = outcome
+                    .tasks
+                    .iter()
+                    .map(|task| task.input_segments.len())
+                    .sum();
+                for task in &outcome.tasks {
+                    assert!(
+                        task.input_segments.len() >= 2,
+                        "cap={cap} count={count}: a one-input task is a no-op"
+                    );
+                    assert!(
+                        decoded_sum(task) <= cap,
+                        "cap={cap} count={count}: {} bytes exceeds the cap",
+                        decoded_sum(task)
+                    );
+                }
+                if cap >= 80_000 {
+                    assert!(
+                        !outcome.tasks.is_empty(),
+                        "cap={cap} count={count}: a triggered group must produce work"
+                    );
+                    assert!(
+                        covered >= count - 1,
+                        "cap={cap} count={count}: covered {covered} segments"
+                    );
+                    assert!(
+                        covered <= count,
+                        "cap={cap} count={count}: covered {covered} > {count}"
+                    );
+                } else {
+                    assert!(
+                        outcome.tasks.is_empty(),
+                        "cap={cap} count={count}: no pair fits"
+                    );
+                    assert_eq!(
+                        outcome.unmergeable_pairs,
+                        count - 1,
+                        "cap={cap} count={count}"
+                    );
+                }
             }
+        }
+    }
+
+    // ── Size-run planner (S+C+A) tests ──────────────────────────────
+
+    const DECODED_BYTES_PER_ROW: u64 = 5 * 8;
+
+    fn rows_for_mib(mib: u64) -> u64 {
+        mib * 1_048_576 / DECODED_BYTES_PER_ROW
+    }
+
+    fn sized_rows(id: u64, rows: u64) -> SegmentCatalogEntry {
+        let mut entry = test_entry_sized(id, 0, "cpu", 500);
+        entry.row_count = rows;
+        entry
+    }
+
+    fn plan(picker: &CompactionPicker, segments: &[SegmentCatalogEntry]) -> PickOutcome {
+        picker.plan_with_active_shard(segments, std::path::Path::new("/out"), None)
+    }
+
+    fn task_ids(outcome: &PickOutcome) -> Vec<Vec<u64>> {
+        outcome
+            .tasks
+            .iter()
+            .map(|task| {
+                task.input_segments
+                    .iter()
+                    .map(|segment| segment.segment_id.0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn decoded_sum(task: &CompactionTask) -> u64 {
+        task.input_segments.iter().map(decoded_bytes_of).sum()
+    }
+
+    fn size_tiered_picker(threshold: usize, cap: u64) -> CompactionPicker {
+        CompactionPicker::with_policy(CompactionPolicy {
+            strategy: CompactionStrategy::SizeTiered,
+            size_tier_threshold: threshold,
+            ..CompactionPolicy::default()
+        })
+        .with_max_input_bytes(cap)
+    }
+
+    #[test]
+    fn a_big_segment_never_merges_with_small_neighbours() {
+        let picker = size_tiered_picker(2, 256 * 1024 * 1024);
+        let segments = vec![
+            sized_rows(1, rows_for_mib(150)),
+            sized_rows(2, rows_for_mib(1) / 2),
+            sized_rows(3, rows_for_mib(1) / 2),
+        ];
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(task_ids(&outcome), vec![vec![2, 3]]);
+        assert_eq!(outcome.unmergeable_pairs, 0);
+    }
+
+    #[test]
+    fn an_adjacent_pair_over_the_hard_cap_is_terminal_and_counted() {
+        let picker = size_tiered_picker(2, 256 * 1024 * 1024);
+        let three_big = [150_u64, 150, 150]
+            .into_iter()
+            .enumerate()
+            .map(|(index, mib)| sized_rows(index as u64 + 1, rows_for_mib(mib)))
+            .collect::<Vec<_>>();
+        let outcome = plan(&picker, &three_big);
+        assert!(outcome.tasks.is_empty(), "no legal pair exists");
+        assert_eq!(outcome.unmergeable_pairs, 2);
+
+        let mixed = vec![
+            sized_rows(1, rows_for_mib(150)),
+            sized_rows(2, rows_for_mib(150)),
+            sized_rows(3, rows_for_mib(1) / 2),
+            sized_rows(4, rows_for_mib(1) / 2),
+        ];
+        let outcome = plan(&picker, &mixed);
+        assert_eq!(task_ids(&outcome), vec![vec![3, 4]]);
+        assert_eq!(outcome.unmergeable_pairs, 1);
+    }
+
+    #[test]
+    fn a_lone_input_may_take_one_partner_up_to_the_hard_cap() {
+        let picker = size_tiered_picker(2, 100_000);
+        let segments = [1_500_u64, 1_000, 1_000]
+            .into_iter()
+            .enumerate()
+            .map(|(index, rows)| sized_rows(index as u64 + 1, rows))
+            .collect::<Vec<_>>();
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(task_ids(&outcome), vec![vec![1, 2]]);
+        assert_eq!(outcome.unmergeable_pairs, 0);
+    }
+
+    #[test]
+    fn a_trailing_singleton_folds_back_inside_the_hard_cap() {
+        let picker = size_tiered_picker(2, 100_000);
+        let segments = [750_u64; 5]
+            .into_iter()
+            .enumerate()
+            .map(|(index, rows)| sized_rows(index as u64 + 1, rows))
+            .collect::<Vec<_>>();
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(task_ids(&outcome), vec![vec![1, 2], vec![3, 4, 5]]);
+    }
+
+    #[test]
+    fn tasks_are_contiguous_in_id_order_and_within_the_run_ratio() {
+        let picker = CompactionPicker::new(2);
+        let segments = [1_u64, 1, 9, 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(index, mib)| sized_rows(index as u64 + 1, rows_for_mib(mib)))
+            .collect::<Vec<_>>();
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(task_ids(&outcome), vec![vec![1, 2], vec![4, 5]]);
+        for task in &outcome.tasks {
+            let ids: Vec<u64> = task
+                .input_segments
+                .iter()
+                .map(|segment| segment.segment_id.0)
+                .collect();
+            assert!(
+                ids.windows(2).all(|pair| pair[0] < pair[1]),
+                "inputs must be contiguous in id order: {ids:?}"
+            );
+            let decoded: Vec<u64> = task.input_segments.iter().map(decoded_bytes_of).collect();
+            let low = decoded.iter().min().copied().unwrap_or(0);
+            let high = decoded.iter().max().copied().unwrap_or(0);
+            assert!(
+                low > 0 && high <= low * SIZE_RUN_RATIO,
+                "one task must stay inside the run ratio: {decoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_shorter_than_the_tier_threshold_stays() {
+        let picker = size_tiered_picker(4, 0);
+        let three = (1..=3).map(|id| sized_rows(id, 1_000)).collect::<Vec<_>>();
+        assert!(plan(&picker, &three).tasks.is_empty());
+
+        let four = (1..=4).map(|id| sized_rows(id, 1_000)).collect::<Vec<_>>();
+        let outcome = plan(&picker, &four);
+        assert_eq!(outcome.tasks.len(), 1);
+        assert_eq!(outcome.tasks[0].input_segments.len(), 4);
+    }
+
+    #[test]
+    fn twcs_merges_similar_runs_only() {
+        let picker = CompactionPicker::new(4);
+        let segments = vec![
+            sized_rows(1, rows_for_mib(150)),
+            sized_rows(2, rows_for_mib(1) / 2),
+            sized_rows(3, rows_for_mib(1) / 2),
+            sized_rows(4, rows_for_mib(1) / 2),
+        ];
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(task_ids(&outcome), vec![vec![2, 3, 4]]);
+    }
+
+    #[test]
+    fn the_ten_hour_shape_drains_without_a_task_over_the_cap() {
+        let picker = CompactionPicker::new(2).with_max_input_bytes(256 * 1024 * 1024);
+        let mut rows = vec![19_481_u64, 7_234_791, 458_907, 7_234_791];
+        rows.extend([458_907_u64; 3]);
+        rows.extend([19_481_u64; 84]);
+        let segments = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row_count)| sized_rows(index as u64 + 1, row_count))
+            .collect::<Vec<_>>();
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(outcome.tasks.len(), 2);
+        for task in &outcome.tasks {
+            let ids: Vec<u64> = task
+                .input_segments
+                .iter()
+                .map(|segment| segment.segment_id.0)
+                .collect();
+            assert!(
+                !ids.contains(&2) && !ids.contains(&4),
+                "the oversized X segments must stay out: {ids:?}"
+            );
+            assert!(
+                decoded_sum(task) <= 256 * 1024 * 1024,
+                "task over the hard cap: {} bytes",
+                decoded_sum(task)
+            );
         }
     }
 

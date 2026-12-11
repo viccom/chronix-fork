@@ -113,14 +113,11 @@ fn a_split_group_still_registers_in_ascending_segment_order() {
     let dir = tempfile::tempdir().unwrap();
     let config = ChronixConfig::builder()
         .data_dir(dir.path())
-        // The cap is a *decoded footprint* estimate, `rows x (columns x 8 + 156)`,
-        // i.e. ~172 B/row here, while the executor rejects on **actual** decoded
-        // bytes (~24 B/row measured). The estimate is deliberately conservative,
-        // so a cap that reliably splits a 5-segment group leaves every chunk well
-        // under the executor's refusal threshold: splitting is forced without any
-        // task failing (which is the point of the cap unit fix; see the plan's
-        // DEV-1 / S1-c notes).
-        .compaction_max_input_bytes(400 * 1024)
+        // The cap uses the executor's decoded-byte unit (`rows x columns x 8`),
+        // and the planner fills to half of it. At 100 KiB, two segments fit
+        // under the hard cap while three exceed the soft target, so the group
+        // splits without any chunk being refused.
+        .compaction_max_input_bytes(100 * 1024)
         .compaction_count_trigger(2)
         // `one_pass` compacts only when the interval is non-zero, so zero keeps
         // the background thread from grabbing the single-pass guard and making
