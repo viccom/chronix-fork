@@ -2592,6 +2592,10 @@ mod tests {
         let config = ChronixConfig::builder()
             .data_dir(tmp.path())
             .memtable_flush_threshold(256) // Tiny threshold to force multiple flushes
+            // Keep the background maintenance thread out of this explicit
+            // compaction test: otherwise it can merge the segments first and
+            // the pass below legitimately completes zero tasks.
+            .maintenance_interval(std::time::Duration::from_secs(3600))
             .build()
             .unwrap();
         let db = Chronix::open(config).unwrap();
