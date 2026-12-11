@@ -254,6 +254,16 @@ short shard narrows it just as fast (`60 s` ⇒ ±2 min).
     the eight size-run planner cases, `no_task_ever_exceeds_the_cap_or_has_one_input`,
     `a_cap_below_every_pair_emits_nothing_and_reports_it`, and `lww_consistency`.
 
+    **Overlap follow-up (2026-12-11, B).** A size run now also joins a segment whose
+    time range overlaps the run, and an overlapping chunk may grow past the soft target
+    up to the hard cap instead of splitting into two overlapping outputs. New flushes
+    after the big segment's range remain separate. Overlap diagnostics no longer log one
+    warning per pair per pass: per-pair detail is `debug!`, and at most one summary
+    `warn!` is emitted per minute per process. Tests:
+    `a_small_segment_inside_a_big_segment_time_range_is_folded`,
+    `a_new_small_flush_after_the_big_range_is_not_folded`, and
+    `overlapping_chunks_are_not_split_while_under_the_hard_cap`.
+
 ## Read records/s target (derived from mainstream reference)
 
 The user set the read bar as "up to 50 concurrent readers, and a returned-records

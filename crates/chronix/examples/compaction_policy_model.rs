@@ -43,6 +43,8 @@ struct SimSegment {
     id: u64,
     rows: u64,
     bytes: u64,
+    min_ts: i64,
+    max_ts: i64,
 }
 
 impl SimSegment {
@@ -53,8 +55,8 @@ impl SimSegment {
             measurement: measurement.to_owned(),
             file: SegmentFile::new(ShardId(1), &format!("seg_{}.csx", self.id))
                 .expect("a name built from digits is valid"),
-            min_timestamp: 0,
-            max_timestamp: 0,
+            min_timestamp: self.min_ts,
+            max_timestamp: self.max_ts,
             row_count: self.rows,
             series_count: 1,
             byte_size: self.bytes,
@@ -246,11 +248,15 @@ fn run_synthetic(args: &Args) -> Result<(), Box<dyn Error>> {
             break;
         }
         if now >= next_flush - 1e-9 {
+            let min_ts = (now * 1_000.0).round() as i64;
+            let max_ts = min_ts + (args.flush_secs * 1_000.0).round() as i64 - 1;
             for group in groups.values_mut() {
                 group.push(SimSegment {
                     id: next_id,
                     rows: args.rows_per_flush,
                     bytes: (args.rows_per_flush as f64 * args.bytes_per_row).round() as u64,
+                    min_ts,
+                    max_ts,
                 });
                 next_id += 1;
             }
@@ -283,10 +289,11 @@ fn run_synthetic(args: &Args) -> Result<(), Box<dyn Error>> {
 
     let mut max_groups = stats.max_groups;
     max_groups.sort_unstable();
+    let overlap_pairs = count_overlaps(&groups);
     println!(
         "policy={:?}/threshold={} mode=synthetic hours={} flushes={} groups={} \
          max_group_p50={} max_group_p95={} max_group_max={} tasks={} fails={} \
-         rewritten_gib={:.1} candidates={}",
+         rewritten_gib={:.1} candidates={} overlap_pairs={}",
         args.strategy,
         args.threshold,
         args.hours,
@@ -299,6 +306,7 @@ fn run_synthetic(args: &Args) -> Result<(), Box<dyn Error>> {
         stats.fails,
         stats.rewritten_bytes as f64 / GIB,
         stats.candidates,
+        overlap_pairs,
     );
     Ok(())
 }
@@ -345,9 +353,10 @@ fn run_snapshot(args: &Args, path: &Path) -> Result<(), Box<dyn Error>> {
 
     let mut sizes: Vec<usize> = groups.values().map(Vec::len).collect();
     sizes.sort_unstable();
+    let overlap_pairs = count_overlaps(&groups);
     println!(
         "policy={:?}/threshold={} mode=snapshot path={} rounds={} tasks={} fails={} \
-         rewritten_gib={:.1} segments_per_group_p50={} p90={} max={}",
+         rewritten_gib={:.1} segments_per_group_p50={} p90={} max={} overlap_pairs={}",
         args.strategy,
         args.threshold,
         path.display(),
@@ -358,6 +367,7 @@ fn run_snapshot(args: &Args, path: &Path) -> Result<(), Box<dyn Error>> {
         percentile(&sizes, 0.50),
         percentile(&sizes, 0.90),
         sizes.last().copied().unwrap_or(0),
+        overlap_pairs,
     );
     Ok(())
 }
@@ -465,6 +475,18 @@ fn apply(
             .iter()
             .map(|segment| segment.byte_size)
             .sum();
+        let min_ts = task
+            .input_segments
+            .iter()
+            .map(|segment| segment.min_timestamp)
+            .min()
+            .unwrap_or(0);
+        let max_ts = task
+            .input_segments
+            .iter()
+            .map(|segment| segment.max_timestamp)
+            .max()
+            .unwrap_or(0);
         let group = groups
             .get_mut(&measurement)
             .expect("a task names an existing measurement");
@@ -473,6 +495,8 @@ fn apply(
             id: *next_id,
             rows,
             bytes,
+            min_ts,
+            max_ts,
         });
         *next_id += 1;
         completed += 1;
@@ -499,6 +523,8 @@ fn load_snapshot(path: &Path) -> Result<BTreeMap<String, Group>, Box<dyn Error>>
     let measurement = index("measurement")?;
     let rows = index("row_count")?;
     let bytes = index("byte_size")?;
+    let min_ts = index("min_ts")?;
+    let max_ts = index("max_ts")?;
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for line in lines {
         let line = line?;
@@ -514,6 +540,8 @@ fn load_snapshot(path: &Path) -> Result<BTreeMap<String, Group>, Box<dyn Error>>
             id: fields[id].parse()?,
             rows: fields[rows].parse()?,
             bytes: fields[bytes].parse()?,
+            min_ts: fields[min_ts].parse()?,
+            max_ts: fields[max_ts].parse()?,
         });
     }
     Ok(groups)
@@ -545,4 +573,23 @@ fn percentile(sorted: &[usize], fraction: f64) -> usize {
     }
     let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
     sorted[index]
+}
+
+fn count_overlaps(groups: &BTreeMap<String, Group>) -> usize {
+    let mut total = 0;
+    for group in groups.values() {
+        let mut ranges: Vec<(i64, i64)> = group
+            .iter()
+            .map(|segment| (segment.min_ts, segment.max_ts))
+            .collect();
+        ranges.sort_unstable();
+        let mut max_end = ranges.first().map(|range| range.1).unwrap_or(0);
+        for &(min_ts, max_ts) in ranges.iter().skip(1) {
+            if max_end >= min_ts {
+                total += 1;
+            }
+            max_end = max_end.max(max_ts);
+        }
+    }
+    total
 }

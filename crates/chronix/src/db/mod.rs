@@ -554,6 +554,10 @@ pub struct DbInner {
     pub(super) compaction_refused_tasks_pending: AtomicUsize,
     /// Rotating cursor so a bounded pass does not starve later groups.
     pub(super) compaction_task_cursor: AtomicUsize,
+    /// Last time an overlap summary was logged (ms since epoch). Individual
+    /// overlapping pairs stay at debug level, so a long run cannot turn the
+    /// diagnostic into a log storm.
+    pub(super) overlap_log_last_ms: AtomicU64,
     /// Number of WAL records replayed by `open()`.
     pub(super) replayed_records: std::sync::atomic::AtomicUsize,
     /// WAL records the replay could not insert (R5). Non-zero means an
@@ -1093,6 +1097,7 @@ impl Chronix {
                 compaction_refused_tasks: parking_lot::Mutex::new(Vec::new()),
                 compaction_refused_tasks_pending: AtomicUsize::new(0),
                 compaction_task_cursor: AtomicUsize::new(0),
+                overlap_log_last_ms: AtomicU64::new(0),
                 replayed_records: std::sync::atomic::AtomicUsize::new(0),
                 replay_skipped_records: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "field-encryption")]

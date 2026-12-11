@@ -712,30 +712,38 @@ fn decoded_bytes_of(segment: &SegmentCatalogEntry) -> u64 {
         .saturating_mul(u64::from(segment.column_count.max(1)) * 8)
 }
 
-/// Split an id-ordered list into runs of similar decoded size.
-fn size_runs<'a>(sorted: &[&'a SegmentCatalogEntry]) -> Vec<Vec<&'a SegmentCatalogEntry>> {
+/// Split an id-ordered list into runs of similar decoded size, or runs whose
+/// next segment overlaps the run's time range.
+///
+/// Time overlap overrides the size ratio: a small segment stranded inside a
+/// larger segment's range can never merge under the size rule alone, so it
+/// would stay as an overlapping read amplifier forever. New flushes that fall
+/// after the large segment's range are still kept apart, which is what stops
+/// the old "rewrite the big segment for every flush" behaviour.
+fn merge_runs<'a>(sorted: &[&'a SegmentCatalogEntry]) -> Vec<Vec<&'a SegmentCatalogEntry>> {
     let mut runs: Vec<Vec<&SegmentCatalogEntry>> = Vec::new();
     let (mut low, mut high) = (0_u64, 0_u64);
+    let (mut min_ts, mut max_ts) = (0_i64, 0_i64);
     for &segment in sorted {
         let bytes = decoded_bytes_of(segment);
-        let joins = match runs.last_mut() {
-            Some(run)
-                if bytes <= low.saturating_mul(SIZE_RUN_RATIO)
-                    && high <= bytes.saturating_mul(SIZE_RUN_RATIO) =>
-            {
+        if let Some(run) = runs.last_mut() {
+            let overlaps = segment.min_timestamp <= max_ts && min_ts <= segment.max_timestamp;
+            let similar = bytes <= low.saturating_mul(SIZE_RUN_RATIO)
+                && high <= bytes.saturating_mul(SIZE_RUN_RATIO);
+            if overlaps || similar {
                 run.push(segment);
-                true
+                low = low.min(bytes);
+                high = high.max(bytes);
+                min_ts = min_ts.min(segment.min_timestamp);
+                max_ts = max_ts.max(segment.max_timestamp);
+                continue;
             }
-            _ => false,
-        };
-        if joins {
-            low = low.min(bytes);
-            high = high.max(bytes);
-        } else {
-            runs.push(vec![segment]);
-            low = bytes;
-            high = bytes;
         }
+        runs.push(vec![segment]);
+        low = bytes;
+        high = bytes;
+        min_ts = segment.min_timestamp;
+        max_ts = segment.max_timestamp;
     }
     runs
 }
@@ -753,18 +761,28 @@ fn plan_group_tasks<'a>(
     let target = max_input_bytes / 2;
     let mut tasks = Vec::new();
     let mut unmergeable_pairs = 0;
-    for run in size_runs(sorted) {
+    for run in merge_runs(sorted) {
         if run.len() < min_run_len.max(2) {
             continue;
         }
         let run_start = tasks.len();
         let mut chunk: Vec<&SegmentCatalogEntry> = Vec::new();
         let mut bytes = 0_u64;
+        let (mut chunk_min_ts, mut chunk_max_ts) = (0_i64, 0_i64);
         for segment in run {
             let next = decoded_bytes_of(segment);
-            let over_target = max_input_bytes != 0 && bytes.saturating_add(next) > target;
-            let over_cap = max_input_bytes != 0 && bytes.saturating_add(next) > max_input_bytes;
-            if !chunk.is_empty() && over_target && (chunk.len() > 1 || over_cap) {
+            let combined = bytes.saturating_add(next);
+            let over_target = max_input_bytes != 0 && combined > target;
+            let over_cap = max_input_bytes != 0 && combined > max_input_bytes;
+            let overlaps_chunk = !chunk.is_empty()
+                && chunk_min_ts <= segment.max_timestamp
+                && segment.min_timestamp <= chunk_max_ts;
+            // Keep time-overlapping inputs together while the hard cap allows
+            // it: splitting them into two outputs would leave the very overlap
+            // this run was formed to remove.
+            let fold_overlap = overlaps_chunk && max_input_bytes != 0 && !over_cap;
+            let mut started_new_chunk = false;
+            if !chunk.is_empty() && over_target && !fold_overlap && (chunk.len() > 1 || over_cap) {
                 if chunk.len() == 1 {
                     // This input cannot pair with anything to its right inside
                     // the cap: it stays, and the pair is reported as terminal.
@@ -773,10 +791,17 @@ fn plan_group_tasks<'a>(
                 } else {
                     tasks.push(std::mem::take(&mut chunk));
                 }
-                bytes = 0;
+                started_new_chunk = true;
             }
             chunk.push(segment);
-            bytes = bytes.saturating_add(next);
+            if chunk.len() == 1 {
+                chunk_min_ts = segment.min_timestamp;
+                chunk_max_ts = segment.max_timestamp;
+            } else {
+                chunk_min_ts = chunk_min_ts.min(segment.min_timestamp);
+                chunk_max_ts = chunk_max_ts.max(segment.max_timestamp);
+            }
+            bytes = if started_new_chunk { next } else { combined };
         }
         if chunk.len() >= 2 {
             tasks.push(chunk);
@@ -1004,6 +1029,13 @@ mod tests {
         entry
     }
 
+    fn sized_rows_at(id: u64, rows: u64, min_ts: i64, max_ts: i64) -> SegmentCatalogEntry {
+        let mut entry = sized_rows(id, rows);
+        entry.min_timestamp = min_ts;
+        entry.max_timestamp = max_ts;
+        entry
+    }
+
     fn plan(picker: &CompactionPicker, segments: &[SegmentCatalogEntry]) -> PickOutcome {
         picker.plan_with_active_shard(segments, std::path::Path::new("/out"), None)
     }
@@ -1046,6 +1078,58 @@ mod tests {
         let outcome = plan(&picker, &segments);
         assert_eq!(task_ids(&outcome), vec![vec![2, 3]]);
         assert_eq!(outcome.unmergeable_pairs, 0);
+    }
+
+    #[test]
+    fn a_small_segment_inside_a_big_segment_time_range_is_folded() {
+        let picker = size_tiered_picker(2, 256 * 1024 * 1024);
+        let segments = vec![
+            sized_rows_at(1, rows_for_mib(150), 0, 10_000),
+            sized_rows_at(2, rows_for_mib(1) / 2, 100, 200),
+        ];
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(
+            task_ids(&outcome),
+            vec![vec![1, 2]],
+            "time overlap must override the size ratio"
+        );
+    }
+
+    #[test]
+    fn a_new_small_flush_after_the_big_range_is_not_folded() {
+        let picker = size_tiered_picker(2, 256 * 1024 * 1024);
+        let segments = vec![
+            sized_rows_at(1, rows_for_mib(150), 0, 10_000),
+            sized_rows_at(2, rows_for_mib(1) / 2, 20_000, 20_100),
+            sized_rows_at(3, rows_for_mib(1) / 2, 30_000, 30_100),
+        ];
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(
+            task_ids(&outcome),
+            vec![vec![2, 3]],
+            "a disjoint new flush must not rewrite the big segment"
+        );
+    }
+
+    #[test]
+    fn overlapping_chunks_are_not_split_while_under_the_hard_cap() {
+        let picker = size_tiered_picker(2, 160_000);
+        let segments = vec![
+            sized_rows_at(1, 1_000, 0, 100),
+            sized_rows_at(2, 1_000, 50, 150),
+            sized_rows_at(3, 1_000, 100, 200),
+            sized_rows_at(4, 1_000, 150, 250),
+        ];
+
+        let outcome = plan(&picker, &segments);
+        assert_eq!(
+            task_ids(&outcome),
+            vec![vec![1, 2, 3, 4]],
+            "a time-overlapping run must not split into two overlapping outputs"
+        );
+        assert_eq!(decoded_sum(&outcome.tasks[0]), 160_000);
     }
 
     #[test]

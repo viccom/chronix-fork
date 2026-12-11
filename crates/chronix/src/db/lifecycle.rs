@@ -1068,16 +1068,12 @@ impl super::Chronix {
         if completed > 0 {
             // After compaction, check for overlapping segments in
             // all measurements that were compacted.
-            {
-                let compacted_measurements: HashSet<String> = tasks
-                    .iter()
-                    .filter_map(|t| t.input_segments.first())
-                    .map(|s| s.measurement.clone())
-                    .collect();
-                for m in &compacted_measurements {
-                    self.detect_segment_overlaps(m);
-                }
-            }
+            let compacted_measurements: HashSet<&str> = tasks
+                .iter()
+                .filter_map(|task| task.input_segments.first())
+                .map(|segment| segment.measurement.as_str())
+                .collect();
+            self.detect_segment_overlaps_batch(&compacted_measurements);
         }
 
         Ok(completed)
@@ -1965,10 +1961,17 @@ impl super::Chronix {
     /// Emits a warning log and increments a metric counter for each
     /// overlap detected.  Returns the number of overlapping segment
     /// pairs found.
+    #[cfg(test)]
     pub(super) fn detect_segment_overlaps(&self, measurement: &str) -> usize {
         let catalog = self.catalog.read();
         let entries = catalog.active_segments_for_measurement(measurement);
-        Self::count_segment_overlaps(measurement, &entries)
+        let count = Self::count_segment_overlaps(&entries);
+        if count > 0 {
+            counter!("chronix_segment_overlaps_detected_total").increment(count as u64);
+            gauge!("chronix_segment_overlaps_current").set(count as f64);
+            self.log_overlap_summary(Some(measurement), 1, count);
+        }
+        count
     }
 
     /// The same check for every measurement a flush produced, under one
@@ -1976,16 +1979,25 @@ impl super::Chronix {
     /// released the lock 1,000 times.
     fn detect_segment_overlaps_batch(&self, measurements: &HashSet<&str>) -> usize {
         let catalog = self.catalog.read();
-        measurements
-            .iter()
-            .map(|measurement| {
-                let entries = catalog.active_segments_for_measurement(measurement);
-                Self::count_segment_overlaps(measurement, &entries)
-            })
-            .sum()
+        let mut total = 0;
+        let mut groups = 0;
+        for measurement in measurements {
+            let entries = catalog.active_segments_for_measurement(measurement);
+            let count = Self::count_segment_overlaps(&entries);
+            if count > 0 {
+                total += count;
+                groups += 1;
+            }
+        }
+        if total > 0 {
+            counter!("chronix_segment_overlaps_detected_total").increment(total as u64);
+            gauge!("chronix_segment_overlaps_current").set(total as f64);
+            self.log_overlap_summary(None, groups, total);
+        }
+        total
     }
 
-    fn count_segment_overlaps(measurement: &str, entries: &[&SegmentCatalogEntry]) -> usize {
+    fn count_segment_overlaps(entries: &[&SegmentCatalogEntry]) -> usize {
         let mut segments: Vec<(chronix_core::SegmentId, i64, i64)> = entries
             .iter()
             .map(|e| (e.segment_id, e.min_timestamp, e.max_timestamp))
@@ -2005,23 +2017,46 @@ impl super::Chronix {
             // Overlap: segment A's max >= segment B's min
             if max_a >= min_b {
                 overlap_count += 1;
-                warn!(
-                    measurement,
+                debug!(
                     segment_a = ?id_a,
                     segment_b = ?id_b,
                     overlap_start = min_b,
                     overlap_end = max_a,
-                    "overlapping segments detected at same level"
+                    "overlapping segment pair"
                 );
             }
         }
-
-        if overlap_count > 0 {
-            counter!("chronix_segment_overlaps_detected_total").increment(overlap_count as u64);
-            gauge!("chronix_segment_overlaps_current").set(overlap_count as f64);
-        }
-
         overlap_count
+    }
+
+    /// Log at most one overlap summary per minute, whatever the number of
+    /// measurements or passes. Per-pair detail stays at debug level.
+    fn log_overlap_summary(&self, measurement: Option<&str>, groups: usize, overlaps: usize) {
+        let now = super::unix_ms_now();
+        let last = self.overlap_log_last_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 60_000 {
+            return;
+        }
+        if self
+            .overlap_log_last_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(measurement) = measurement {
+            warn!(
+                measurement,
+                overlaps,
+                "overlapping segments detected at same level (summary; per-pair details at debug)"
+            );
+        } else {
+            warn!(
+                groups,
+                overlaps,
+                "overlapping segments detected at same level (summary; per-pair details at debug)"
+            );
+        }
     }
 }
 
