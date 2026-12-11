@@ -178,6 +178,17 @@ Full rationale and evidence: `rs-iot/docs/designs/
 | `cargo check` Linux / `cargo xwin` Windows-msvc (workspace default members) / apple-darwin (POC linking this fork) | all exit 0 — **measured before items 8–11; not re-run since** |
 | platform gating after items 8–11 (code review, 2026-12-07) | the new code adds **no** new `cfg` gates: `trim_allocator` is `#[cfg(target_os = "linux")]` with an empty non-Linux definition, `with_deferred_sync(cfg!(...))` and `if cfg!(target_os = "linux")` are *expressions* that compile on every target, and DEV-9's unit conversions are platform-independent |
 
+### Manual diagnostics
+
+`crates/chronix/src/db/lifecycle.rs` keeps an `#[ignore]` test that exports every active
+segment of a closed database as CSV; `examples/compaction_policy_model.rs --snapshot` reads it.
+It opens the database read-only and creates nothing:
+
+```bash
+CHRONIX_DUMP_DIR=/path/to/data CHRONIX_DUMP_OUT=/tmp/segments.csv \
+  cargo test -j 2 -p chronix --lib dump_active_segments_csv -- --ignored --nocapture
+```
+
 ### Batch A/B (2026-12-09, `480ee52` + `170021b`)
 
 12. **Flush age decoupled from the maintenance cadence** — `chronix-core/src/config.rs`,

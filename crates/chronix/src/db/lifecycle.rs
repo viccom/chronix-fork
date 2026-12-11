@@ -2416,3 +2416,80 @@ mod pass_selection_tests {
         );
     }
 }
+
+/// Manual catalog diagnostics.
+///
+/// These do not run in CI: they need a database directory and write a file
+/// outside the test's temporary tree. The compaction model consumes the CSV
+/// this produces, so the column names are part of the contract with
+/// `examples/compaction_policy_model.rs`.
+#[cfg(test)]
+mod diagnostic_tests {
+    use std::io::Write;
+
+    use chronix_core::{ChronixConfig, SegmentState};
+
+    use crate::Chronix;
+
+    fn csv_field(value: &str) -> String {
+        if value.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_owned()
+        }
+    }
+
+    /// Dump every active segment, oldest id first, as the CSV the policy
+    /// model's `--snapshot` mode reads.
+    ///
+    /// ```bash
+    /// CHRONIX_DUMP_DIR=/path/to/data CHRONIX_DUMP_OUT=/tmp/segments.csv \
+    ///   cargo test -j 2 -p chronix --lib dump_active_segments_csv -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "manual diagnostic: set CHRONIX_DUMP_DIR and CHRONIX_DUMP_OUT"]
+    fn dump_active_segments_csv() {
+        let dir = std::env::var("CHRONIX_DUMP_DIR")
+            .expect("CHRONIX_DUMP_DIR must name a Chronix data directory");
+        let out = std::env::var("CHRONIX_DUMP_OUT").expect("CHRONIX_DUMP_OUT must name the CSV");
+        let db = Chronix::open(ChronixConfig {
+            data_dir: dir.into(),
+            read_only: true,
+            ..ChronixConfig::default()
+        })
+        .expect("the read-only open must succeed");
+
+        let catalog = db.catalog.read();
+        let mut segments: Vec<_> = catalog
+            .all_segments()
+            .into_iter()
+            .filter(|entry| entry.state == SegmentState::Active)
+            .collect();
+        segments.sort_by_key(|entry| entry.segment_id);
+
+        let file = std::fs::File::create(&out).expect("the output CSV must be creatable");
+        let mut writer = std::io::BufWriter::new(file);
+        writeln!(
+            writer,
+            "segment_id,shard,measurement,row_count,byte_size,column_count,min_ts,max_ts"
+        )
+        .expect("the header write must succeed");
+        for entry in &segments {
+            writeln!(
+                writer,
+                "{},{},{},{},{},{},{},{}",
+                entry.segment_id.0,
+                entry.shard_id.0,
+                csv_field(&entry.measurement),
+                entry.row_count,
+                entry.byte_size,
+                entry.column_count,
+                entry.min_timestamp,
+                entry.max_timestamp
+            )
+            .expect("a segment row write must succeed");
+        }
+        writer.flush().expect("the CSV flush must succeed");
+        eprintln!("wrote {} active segments to {out}", segments.len());
+    }
+}
