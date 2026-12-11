@@ -836,7 +836,7 @@ impl SegmentCatalog {
     }
 
     /// The same count, allowed to be stale by up to
-    /// [`GROUP_MAX_SCAN_INTERVAL_MS`] **for the write-path throttle only**.
+    /// `GROUP_MAX_SCAN_INTERVAL_MS` **for the write-path throttle only**.
     ///
     /// Two accessors rather than one, because the two callers want opposite
     /// things and a single cached answer cannot serve both:
@@ -853,7 +853,7 @@ impl SegmentCatalog {
     /// The split exists because the first version of this fix served both from
     /// the rate-capped cache, and the reporting test caught it: right after a
     /// flush it reported `max_segments_per_group = 0` while the catalog held a
-    /// segment (stage9 [9F], 2026-12-07). A cache that is correct for a control
+    /// segment (stage9 `[9F]`, 2026-12-07). A cache that is correct for a control
     /// loop is not automatically correct for a gauge.
     #[must_use]
     pub fn max_segments_per_shard_measurement_for_backpressure(&self) -> usize {

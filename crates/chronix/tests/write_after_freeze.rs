@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may unwrap
 //! A write whose WAL append succeeded must never be reported as "not written",
-//! and never land in a memtable its flush has already dropped (review item R1).
+//! and never land in a memtable its flush has already dropped.
 //!
 //! `write_batch` appends to the WAL first, then inserts into the memtable, and
 //! propagates an insert error to the caller with `?`. That is only correct if

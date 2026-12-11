@@ -1,10 +1,8 @@
 //! A large unflushed WAL must not be materialised whole at open.
 //!
-//! R2: `open()` used to collect every WAL record above the floor into one
-//! `Vec` and only flush after the whole replay. A 512 MiB WAL measured a
-//! 10.26 GiB peak. This test creates an unflushed WAL in a child process,
-//! aborts it (no `close()`), then opens the directory with a small memtable
-//! threshold and watches both the process high-water mark and the heap peak.
+//! This test creates an unflushed WAL in a child process, aborts it (no
+//! `close()`), then opens the directory with a small memtable threshold and
+//! watches both the process high-water mark and the heap peak.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may unwrap
 #![allow(unsafe_code)] // the allocator measurement is the point of the test

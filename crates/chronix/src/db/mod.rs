@@ -131,7 +131,7 @@ pub struct DatabaseStatistics {
     /// Approximate heap held by the inverted tag index.
     ///
     /// Per-segment tag metadata survives for the process lifetime, so this is
-    /// a segment-derived term that used to be invisible in `statistics()`.
+    /// a segment-derived term reported by `statistics()`.
     pub tag_index_bytes: usize,
     /// Heap held by per-segment series bloom filters.
     pub blooms_bytes: usize,
@@ -560,7 +560,7 @@ pub struct DbInner {
     pub(super) overlap_log_last_ms: AtomicU64,
     /// Number of WAL records replayed by `open()`.
     pub(super) replayed_records: std::sync::atomic::AtomicUsize,
-    /// WAL records the replay could not insert (R5). Non-zero means an
+    /// WAL records the replay could not insert. Non-zero means an
     /// acknowledged record was skipped: it stays in the WAL above the floor
     /// only until the next flush, so this is the number to alert on.
     pub(super) replay_skipped_records: std::sync::atomic::AtomicU64,
@@ -942,10 +942,8 @@ impl Chronix {
 
         // The WAL above the catalog's floor is replayed *after* the handle is
         // built (see `replay_wal_streaming`): the replay flushes as it goes,
-        // and a flush registers segments through the handle. Nothing is
-        // materialised here first — the old `replay_range` collected every
-        // record above the floor into one `Vec` before inserting any of it,
-        // which is what let a large WAL take the process down at open (R2).
+        // and a flush registers segments through the handle. `replay_range`
+        // reads the WAL incrementally instead of collecting it whole first.
         let wal_floor = catalog.wal_floor();
         // Tombstones come from the catalog, their only durable record. A
         // delete flushes first, so every point a tombstone covers is already
@@ -1458,7 +1456,7 @@ mod tests {
         Point::new(key, fields, ts).unwrap()
     }
 
-    /// R5: a replay that skipped an acknowledged record must be visible to
+    /// A replay that skipped an acknowledged record must be visible to
     /// the host, not only in a log line. The insert-failure path itself is
     /// unreachable without a corrupted/frozen memtable, so the counter's
     /// exposure is tested directly.

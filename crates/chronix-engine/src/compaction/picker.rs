@@ -445,7 +445,7 @@ impl CompactionPicker {
     /// Plan with the current active shard known, returning both the tasks and
     /// the number of adjacent pairs that are terminal under `max_input_bytes`.
     ///
-    /// This is the statistics-bearing entry point; [`pick_with_active_shard`]
+    /// This is the statistics-bearing entry point; `pick_with_active_shard`
     /// is the task-only wrapper used by older callers.
     #[must_use]
     pub fn plan_with_active_shard(

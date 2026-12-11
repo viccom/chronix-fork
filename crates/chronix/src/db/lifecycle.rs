@@ -1081,13 +1081,10 @@ impl super::Chronix {
 
     /// Replay the WAL above `floor` into the memtables, flushing as it goes.
     ///
-    /// The old path (`replay_range`) collected every record above the floor
-    /// into one `Vec` before inserting any of it, and then flushed once at
-    /// the end — so a crash with a large unflushed WAL took the process down
-    /// at open, and an OOM here is a restart loop (R2). This reads the WAL
-    /// file by file and record by record, and whenever a shard's memtable
-    /// crosses the flush threshold it writes that shard out through
-    /// `register_flushed`, exactly as the flush thread would.
+    /// Records are read file by file and record by record, and whenever a
+    /// shard's memtable crosses the flush threshold it writes that shard out
+    /// through `register_flushed`, exactly as the flush thread would. A large
+    /// unflushed WAL therefore never has to fit in memory at once.
     ///
     /// **The WAL floor advances after every successful mid-replay flush.**
     /// The segments and their catalog entries are durable before the floor
@@ -1178,7 +1175,7 @@ impl super::Chronix {
                         warn!(seq = record.sequence_no, error = %e, "Skipping WAL record during replay");
                     }
                 }
-                // Counted (R5): a skipped record is an acknowledged write
+                // A skipped record is an acknowledged write
                 // that did not make it into a memtable, and it stays above
                 // the floor until the next flush.
                 if record_skipped {
