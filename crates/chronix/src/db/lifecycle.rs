@@ -750,6 +750,66 @@ impl super::Chronix {
 
     // ── Compaction ──────────────────────────────────────────────────
 
+    /// Remember one task the executor refused because its decoded inputs
+    /// exceeded `compaction_max_input_bytes`.
+    ///
+    /// The memo is keyed by the exact input-id set. The new planner predicts
+    /// the same cap from `row_count × columns × 8`, so a refusal means the
+    /// estimate was too low for this schema (for example a wide string
+    /// column). Without the memo the picker would emit the same task on every
+    /// pass and the executor would read and refuse it forever.
+    fn remember_refused_task(&self, task: &chronix_engine::compaction::CompactionTask) {
+        let ids: HashSet<u64> = task
+            .input_segments
+            .iter()
+            .map(|segment| segment.segment_id.0)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut refused = self.compaction_refused_tasks.lock();
+        if refused.iter().any(|known| known == &ids) {
+            return;
+        }
+        refused.push(ids);
+        self.compaction_refused_tasks_pending
+            .store(refused.len(), Ordering::Relaxed);
+    }
+
+    /// Drop tasks that repeat a refused input set, forgetting any set whose
+    /// inputs have left the active catalog.
+    ///
+    /// A set is forgotten as soon as **any** of its inputs is gone: it can no
+    /// longer describe a future task, and keeping it would only grow the memo.
+    fn drop_refused_tasks(
+        &self,
+        segments: &[SegmentCatalogEntry],
+        tasks: Vec<chronix_engine::compaction::CompactionTask>,
+    ) -> Vec<chronix_engine::compaction::CompactionTask> {
+        let active: HashSet<u64> = segments
+            .iter()
+            .map(|segment| segment.segment_id.0)
+            .collect();
+        let mut refused = self.compaction_refused_tasks.lock();
+        refused.retain(|ids| ids.iter().all(|id| active.contains(id)));
+        self.compaction_refused_tasks_pending
+            .store(refused.len(), Ordering::Relaxed);
+        if refused.is_empty() {
+            return tasks;
+        }
+        tasks
+            .into_iter()
+            .filter(|task| {
+                let ids: HashSet<u64> = task
+                    .input_segments
+                    .iter()
+                    .map(|segment| segment.segment_id.0)
+                    .collect();
+                !refused.iter().any(|known| known.is_subset(&ids))
+            })
+            .collect()
+    }
+
     /// Run compaction on all eligible shards.
     ///
     /// Uses the `CompactionPicker` to identify shards with enough L0
@@ -814,11 +874,14 @@ impl super::Chronix {
         };
 
         let segments_dir = self.config.data_dir.join("segments");
-        let tasks = self.compaction_picker.pick_with_active_shard(
+        let outcome = self.compaction_picker.plan_with_active_shard(
             &segments,
             &segments_dir,
             self.shards.active_shard(),
         );
+        self.compaction_unmergeable_pairs
+            .store(outcome.unmergeable_pairs, Ordering::Relaxed);
+        let tasks = self.drop_refused_tasks(&segments, outcome.tasks);
         // Bound the pass **by group**: a group split into chunks by the picker
         // must be registered in ascending segment order, because registration
         // order is what the read path resolves last-write-wins on. Sorting or
@@ -1338,6 +1401,12 @@ impl super::Chronix {
                 Err(e) => {
                     self.compaction_task_failures_total
                         .fetch_add(1, Ordering::Relaxed);
+                    if matches!(
+                        e,
+                        chronix_engine::compaction::CompactionError::InputTooLarge { .. }
+                    ) {
+                        self.remember_refused_task(task);
+                    }
                     warn!(
                         shard = %task.shard_id,
                         error = %e,
@@ -2491,5 +2560,139 @@ mod diagnostic_tests {
         }
         writer.flush().expect("the CSV flush must succeed");
         eprintln!("wrote {} active segments to {out}", segments.len());
+    }
+}
+
+/// Compaction convergence: terminal pairs and the refusal memo.
+#[cfg(test)]
+mod refusal_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use chronix_core::{ChronixConfig, SegmentFile, SegmentId, SegmentState, ShardId};
+    use chronix_engine::compaction::{CompactionError, CompactionLevel, CompactionTask};
+    use chronix_engine::index::SegmentCatalogEntry;
+
+    use crate::prelude::*;
+    use crate::{Chronix, fields, tags};
+
+    fn open_db(dir: &tempfile::TempDir, max_input_bytes: usize) -> Chronix {
+        let config = ChronixConfig::builder()
+            .data_dir(dir.path())
+            .compaction_count_trigger(2)
+            .compaction_size_tier_threshold(2)
+            .compaction_max_input_bytes(max_input_bytes)
+            .maintenance_interval(Duration::ZERO)
+            .build()
+            .expect("test config");
+        Chronix::open(config).expect("test database")
+    }
+
+    fn failed_task(ids: &[u64]) -> CompactionTask {
+        let input_segments = ids
+            .iter()
+            .map(|&id| SegmentCatalogEntry {
+                segment_id: SegmentId(id),
+                shard_id: ShardId(0),
+                measurement: "m".to_owned(),
+                file: SegmentFile::new(ShardId(0), &format!("seg_{id}.csx")).expect("fixture name"),
+                min_timestamp: 0,
+                max_timestamp: 0,
+                row_count: 10,
+                series_count: 1,
+                byte_size: 100,
+                row_group_count: 1,
+                column_count: 1,
+                column_stats: Vec::new(),
+                state: SegmentState::Active,
+            })
+            .collect();
+        CompactionTask {
+            shard_id: ShardId(0),
+            input_segments,
+            source_level: CompactionLevel::L0,
+            target_level: CompactionLevel::L1,
+            segments_dir: PathBuf::from("/out"),
+            output: SegmentFile::new(ShardId(0), "merged.csx").expect("fixture name"),
+        }
+    }
+
+    #[test]
+    fn a_refused_input_set_is_not_selected_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_db(&dir, 256 * 1024 * 1024);
+        let key = SeriesKey::new("m", tags! { "h" => "a" }).expect("series");
+        for point in 0..2 {
+            db.insert(&Point::new(key.clone(), fields! { "v" => 1.0 }, point + 1).expect("point"))
+                .expect("insert");
+            db.flush().expect("flush");
+        }
+
+        let ids: Vec<u64> = db
+            .catalog
+            .read()
+            .all_segments()
+            .into_iter()
+            .filter(|entry| entry.state == SegmentState::Active)
+            .map(|entry| entry.segment_id.0)
+            .collect();
+        assert_eq!(ids.len(), 2, "one segment per flush");
+        {
+            let mut refused = db.compaction_refused_tasks.lock();
+            refused.push(ids.iter().copied().collect());
+            db.compaction_refused_tasks_pending
+                .store(refused.len(), Ordering::Relaxed);
+        }
+
+        let completed = db.compact().expect("compact");
+        assert_eq!(completed, 0, "the only task repeats a refused set");
+        assert_eq!(db.statistics().compaction_refused_tasks_pending, 1);
+    }
+
+    #[test]
+    fn an_input_too_large_result_is_memoized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_db(&dir, 256 * 1024 * 1024);
+        let task = failed_task(&[1, 2]);
+        let mut lease = db.segment_leases.acquire(std::iter::empty::<SegmentId>());
+        let mut completed = 0;
+        let mut merged = 0;
+
+        db.apply_compaction_results(
+            &[task],
+            vec![Err(CompactionError::InputTooLarge {
+                loaded_bytes: 100,
+                limit_bytes: 10,
+            })],
+            &mut lease,
+            &mut completed,
+            &mut merged,
+        )
+        .expect("apply failure");
+
+        assert_eq!(db.statistics().compaction_task_failures_total, 1);
+        assert_eq!(db.statistics().compaction_refused_tasks_pending, 1);
+    }
+
+    #[test]
+    fn unmergeable_pairs_are_reported_from_the_last_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_db(&dir, 8_000);
+        let key = SeriesKey::new("m", tags! { "h" => "a" }).expect("series");
+        for segment in 0..3 {
+            for row in 0..300 {
+                db.insert(
+                    &Point::new(key.clone(), fields! { "v" => 1.0 }, segment * 1_000 + row)
+                        .expect("point"),
+                )
+                .expect("insert");
+            }
+            db.flush().expect("flush");
+        }
+
+        let completed = db.compact().expect("compact");
+        assert_eq!(completed, 0);
+        assert_eq!(db.statistics().compaction_unmergeable_pairs, 2);
     }
 }

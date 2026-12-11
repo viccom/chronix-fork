@@ -380,6 +380,12 @@ impl Chronix {
         let compaction_task_failures_total = self
             .compaction_task_failures_total
             .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_unmergeable_pairs = self
+            .compaction_unmergeable_pairs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let compaction_refused_tasks_pending = self
+            .compaction_refused_tasks_pending
+            .load(std::sync::atomic::Ordering::Relaxed);
         let compaction_running = self
             .compaction_running
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -411,6 +417,9 @@ impl Chronix {
         gauge!("chronix_compaction_pending_tasks").set(compaction_pending_tasks as f64);
         gauge!("chronix_compaction_deferred_tasks").set(compaction_deferred_tasks as f64);
         gauge!("chronix_compaction_last_duration_ms").set(compaction_last_duration_ms as f64);
+        gauge!("chronix_compaction_unmergeable_pairs").set(compaction_unmergeable_pairs as f64);
+        gauge!("chronix_compaction_refused_tasks_pending")
+            .set(compaction_refused_tasks_pending as f64);
         gauge!("chronix_storage_disk_usage_bytes").set(self.disk_usage_bytes() as f64);
 
         DatabaseStatistics {
@@ -440,6 +449,8 @@ impl Chronix {
             compaction_last_duration_ms,
             compaction_tasks_completed_total,
             compaction_task_failures_total,
+            compaction_unmergeable_pairs,
+            compaction_refused_tasks_pending,
             compaction_running,
             compaction_backpressure_active,
         }

@@ -84,6 +84,8 @@ for installing a recorder (e.g., `metrics-exporter-prometheus`).
 | `chronix_backup_bytes_total` | Counter | `backup()` | Bytes the checkpoints placed. Hard-linked segments count their size, so this measures the database rather than the disk the backup consumed |
 | `chronix_backup_duration_seconds` | Histogram | `backup()` | How long a checkpoint takes, flush included |
 | `chronix_compaction_backpressure_active` | Gauge | `apply_backpressure()` | 1.0 when write throttling is active, 0.0 otherwise |
+| `chronix_compaction_unmergeable_pairs` | Gauge | `compact()` | Adjacent segment pairs the latest pass left terminal because their decoded inputs exceed `compaction_max_input_bytes`. Not failures: no task is emitted for them |
+| `chronix_compaction_refused_tasks_pending` | Gauge | `compact()` | Input-id sets memoized after an `InputTooLarge` refusal. A task repeating one is not selected again; the set is forgotten when any input leaves the catalog |
 | `chronix_catalog_fsync_total` | Counter | the catalog manifest | Manifest fsyncs. Beside `chronix_wal_fsync_total`: on flash the fsync rate is the wear rate. A compaction is **one**, whatever it retires, and so is a delete however many tombstones it produces |
 | `chronix_maintenance_running` | Gauge | the maintenance thread, refreshed each tick | `1` while it is alive, `0` once it has ended. Everything a database does for itself happens there, so a `0` — or an absence lasting longer than a tick — means the process will stop accepting writes and only a restart recovers. **The one to alert on** |
 | `chronix_maintenance_panics_total` | Counter | the maintenance thread | Passes that panicked. The thread survives one and the other passes keep running, so this is a defect report rather than an outage |

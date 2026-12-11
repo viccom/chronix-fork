@@ -182,6 +182,16 @@ pub struct DatabaseStatistics {
     pub compaction_tasks_completed_total: u64,
     /// Compaction task failures since process start.
     pub compaction_task_failures_total: u64,
+    /// Adjacent pairs the latest picker pass left terminal because their
+    /// decoded inputs exceed the executor's hard cap.
+    ///
+    /// These are not failures: no task was emitted, so the executor never
+    /// reads and refuses them. The number is per `(shard, measurement)` group
+    /// and stops growing once a shard is sealed.
+    pub compaction_unmergeable_pairs: usize,
+    /// Refused input sets currently memoized to keep the picker from selecting
+    /// the same forever-too-large task on every pass.
+    pub compaction_refused_tasks_pending: usize,
     /// Whether a compaction pass currently holds the single-pass guard.
     pub compaction_running: bool,
     /// Whether the current largest `(shard, measurement)` group is above the
@@ -534,6 +544,14 @@ pub struct DbInner {
     pub(super) compaction_tasks_completed_total: AtomicU64,
     /// Compaction task failures since process start.
     pub(super) compaction_task_failures_total: AtomicU64,
+    /// Terminal adjacent pairs reported by the latest compaction pass.
+    pub(super) compaction_unmergeable_pairs: AtomicUsize,
+    /// Input id sets whose compaction task the executor refused with
+    /// `InputTooLarge`. A task containing one of these sets is not selected
+    /// again; a set is forgotten once any of its inputs leaves the catalog.
+    pub(super) compaction_refused_tasks: parking_lot::Mutex<Vec<HashSet<u64>>>,
+    /// Number of sets in `compaction_refused_tasks`, mirrored for metrics.
+    pub(super) compaction_refused_tasks_pending: AtomicUsize,
     /// Rotating cursor so a bounded pass does not starve later groups.
     pub(super) compaction_task_cursor: AtomicUsize,
     /// Number of WAL records replayed by `open()`.
@@ -1071,6 +1089,9 @@ impl Chronix {
                 compaction_last_duration_ms: AtomicU64::new(0),
                 compaction_tasks_completed_total: AtomicU64::new(0),
                 compaction_task_failures_total: AtomicU64::new(0),
+                compaction_unmergeable_pairs: AtomicUsize::new(0),
+                compaction_refused_tasks: parking_lot::Mutex::new(Vec::new()),
+                compaction_refused_tasks_pending: AtomicUsize::new(0),
                 compaction_task_cursor: AtomicUsize::new(0),
                 replayed_records: std::sync::atomic::AtomicUsize::new(0),
                 replay_skipped_records: std::sync::atomic::AtomicU64::new(0),

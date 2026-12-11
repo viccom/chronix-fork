@@ -239,6 +239,21 @@ short shard narrows it just as fast (`60 s` ⇒ ±2 min).
     `chronix-test-artifacts/history-bench-runs/20261209-compaction-e4-coverage-fix/`.
     The amplification, not group coverage, is what has to be fixed next.
 
+15. **Compaction convergence: similar-size runs, output target, terminal pairs** —
+    `chronix-engine/src/compaction/picker.rs`, `chronix/src/db/{mod,lifecycle,accessors}.rs`
+    (`2026-12-11`). The picker now plans by segment id order: split into runs whose
+    decoded sizes are within `SIZE_RUN_RATIO` (4x), fill each run to half of
+    `compaction_max_input_bytes`, and never emit a task whose decoded input exceeds the
+    hard cap. An adjacent pair over the cap is **terminal**: no task is emitted, so the
+    executor no longer reads and refuses it on every pass. `PickOutcome` reports
+    `unmergeable_pairs`; `DatabaseStatistics.compaction_unmergeable_pairs` (gauge
+    `chronix_compaction_unmergeable_pairs`) carries it. If the estimate is wrong for a
+    schema, an `InputTooLarge` refusal memoizes the task's input-id set and the picker
+    skips it until an input leaves the catalog; `compaction_refused_tasks_pending`
+    (gauge `chronix_compaction_refused_tasks_pending`) exposes the memo. Tests:
+    the eight size-run planner cases, `no_task_ever_exceeds_the_cap_or_has_one_input`,
+    `a_cap_below_every_pair_emits_nothing_and_reports_it`, and `lww_consistency`.
+
 ## Read records/s target (derived from mainstream reference)
 
 The user set the read bar as "up to 50 concurrent readers, and a returned-records
